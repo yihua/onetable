@@ -414,8 +414,8 @@ public class IcebergConversionTarget implements ConversionTarget {
    * committed while the transaction commits, with Iceberg's validations. A conflict fails the sync
    * with a {@link org.apache.iceberg.exceptions.ValidationException}.
    *
-   * @param baseSnapshotId the snapshot the source state of the diff was computed from, or null
-   *     when unknown, in which case only the commits during the transaction's commit are checked
+   * @param baseSnapshotId the snapshot the source state of the diff was computed from, or null when
+   *     unknown, in which case only the commits during the transaction's commit are checked
    */
   public void stageConcurrencyValidation(Long baseSnapshotId) {
     this.stagedConcurrencyValidation = true;
@@ -442,8 +442,7 @@ public class IcebergConversionTarget implements ConversionTarget {
           ((HasTableOperations) transaction.table()).operations().current(),
           table.io(),
           stagedBaseSnapshotId,
-          touched,
-          !internalFilesDiff.dataFilesRemoved().isEmpty());
+          touched);
     }
     if (stagedRewrite) {
       Set<String> deletionVectorFiles =

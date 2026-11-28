@@ -174,7 +174,11 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
     for (Snapshot snapshot : IcebergSnapshotInstants.recordedAncestorsOldestFirst(icebergTable)) {
       HoodieInstant recorded =
           IcebergSnapshotInstants.recordedInstant(snapshot, metaClient.getInstantGenerator());
-      if (recorded.requestedTime().equals(commitTime) && recorded.getAction().equals(action)) {
+      // A compaction or clustering shows as pending under its own action and is recorded under
+      // the action it completes as, so only the time identifies it; a savepoint shares its
+      // commit's time and is not what a rollback undoes.
+      if (recorded.requestedTime().equals(commitTime)
+          && !HoodieTimeline.SAVEPOINT_ACTION.equals(recorded.getAction())) {
         throw new IllegalStateException(
             String.format(
                 "Instant %s of table %s is recorded by Iceberg snapshot %d, so it completed after"
@@ -192,7 +196,8 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
    * hold a timeline loaded before the foreign snapshot was committed.
    */
   @Override
-  public <T> void createFileInMetaPath(String filename, Option<T> metadata, boolean allowOverwrite) {
+  public <T> void createFileInMetaPath(
+      String filename, Option<T> metadata, boolean allowOverwrite) {
     refuseWritesAfterForeignDataChange(metaClient);
     super.createFileInMetaPath(filename, metadata, allowOverwrite);
   }

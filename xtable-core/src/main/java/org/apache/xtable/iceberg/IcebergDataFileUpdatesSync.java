@@ -372,6 +372,21 @@ public class IcebergDataFileUpdatesSync {
       }
       if (!filesDeletedWhole.isEmpty()) {
         // A row delta that only removes files is labelled an overwrite.
+        Snapshot startingSnapshot = transaction.table().currentSnapshot();
+        if (validateConcurrentDeletes && startingSnapshot != null) {
+          // An overwrite that only removes files is labelled a delete as well, and it can check
+          // for deletes other writers add to those files while the commit retries.
+          OverwriteFiles overwrite =
+              transaction
+                  .newOverwrite()
+                  .validateFromSnapshot(startingSnapshot.snapshotId())
+                  .validateNoConflictingDeletes();
+          filesDeletedWhole.forEach(overwrite::deleteFile);
+          filesRemoved.values().forEach(overwrite::deleteFile);
+          overwrite.set(TableSyncMetadata.XTABLE_METADATA, metadata.toJson());
+          overwrite.commit();
+          return Collections.emptySet();
+        }
         DeleteFiles deleteFiles = transaction.newDelete().validateFilesExist();
         filesDeletedWhole.forEach(deleteFiles::deleteFile);
         filesRemoved.values().forEach(deleteFiles::deleteFile);
@@ -389,7 +404,7 @@ public class IcebergDataFileUpdatesSync {
       rowDelta.validateFromSnapshot(currentSnapshot.snapshotId());
     }
     rowDelta.validateDeletedFiles();
-    if (validateConcurrentDeletes) {
+    if (validateConcurrentDeletes && (!filesRemoved.isEmpty() || !positionsToWrite.isEmpty())) {
       Set<List<PartitionValue>> changedPartitions = new LinkedHashSet<>(partitions);
       internalFilesDiff
           .dataFilesRemoved()

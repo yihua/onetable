@@ -15,13 +15,15 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
+ 
 package org.apache.xtable;
 
 import java.util.Collections;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+
+import lombok.extern.log4j.Log4j2;
 
 import org.apache.hudi.common.HoodieTableFormat;
 import org.apache.hudi.common.config.LockConfiguration;
@@ -36,7 +38,6 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
-import org.apache.iceberg.util.PropertyUtil;
 
 /**
  * How a Hudi write relates to the commits other Iceberg writers make to the same table through the
@@ -50,6 +51,7 @@ import org.apache.iceberg.util.PropertyUtil;
  * several writers at once, so the write requires the settings under which the publish holds Hudi's
  * lock and Iceberg's own retries only ever meet commits of other writers.
  */
+@Log4j2
 final class IcebergForeignWrites {
   static final String MODE = "xtable.iceberg.foreign-writes";
 
@@ -125,15 +127,24 @@ final class IcebergForeignWrites {
               HoodieFailedWritesCleaningPolicy.LAZY));
     }
     if (table != null) {
-      long retryTimeout =
-          PropertyUtil.propertyAsLong(
-              table.properties(),
-              TableProperties.COMMIT_TOTAL_RETRY_TIME_MS,
-              TableProperties.COMMIT_TOTAL_RETRY_TIME_MS_DEFAULT);
       long lockWait =
           writeProps.getLong(
               LockConfiguration.LOCK_ACQUIRE_WAIT_TIMEOUT_MS_PROP_KEY,
               LockConfiguration.DEFAULT_LOCK_ACQUIRE_WAIT_TIMEOUT_MS);
+      String configured = table.properties().get(TableProperties.COMMIT_TOTAL_RETRY_TIME_MS);
+      if (configured == null) {
+        // Iceberg's default retries for longer than any lock wait; that only delays other Hudi
+        // writers, which then fail to get the lock and retry, so it is not refused.
+        log.warn(
+            "Iceberg table {} does not set {}, so a Hudi publish may hold the lock for up to {} ms"
+                + " while Iceberg retries, longer than another Hudi writer waits for it ({} ms)",
+            table.name(),
+            TableProperties.COMMIT_TOTAL_RETRY_TIME_MS,
+            TableProperties.COMMIT_TOTAL_RETRY_TIME_MS_DEFAULT,
+            lockWait);
+        return;
+      }
+      long retryTimeout = Long.parseLong(configured.trim());
       if (retryTimeout >= lockWait) {
         throw refusal(
             tableName,

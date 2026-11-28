@@ -577,7 +577,8 @@ public class IcebergTableFormat implements HoodieTableFormat {
     List<Snapshot> ancestors = IcebergSnapshotInstants.recordedAncestorsOldestFirst(table);
     for (int i = ancestors.size() - 1; i >= 0; i--) {
       HoodieInstant recorded =
-          IcebergSnapshotInstants.recordedInstant(ancestors.get(i), metaClient.getInstantGenerator());
+          IcebergSnapshotInstants.recordedInstant(
+              ancestors.get(i), metaClient.getInstantGenerator());
       if (HoodieTimeline.SAVEPOINT_ACTION.equals(recorded.getAction())
           && recorded.requestedTime().equals(savepoint.requestedTime())) {
         String tag = savepointTag(savepoint.requestedTime());
@@ -595,9 +596,9 @@ public class IcebergTableFormat implements HoodieTableFormat {
 
   /**
    * Reports the Iceberg snapshot current at the start of a write as the state the write is computed
-   * against, which Hudi keeps in the write's commit metadata, see {@link #BASE_SNAPSHOT_ID}. A table
-   * written by several writers at once also has its concurrency settings checked here, the first
-   * point the format sees the writer's configuration.
+   * against, which Hudi keeps in the write's commit metadata, see {@link #BASE_SNAPSHOT_ID}. A
+   * table written by several writers at once also has its concurrency settings checked here, the
+   * first point the format sees the writer's configuration.
    */
   @Override
   public Option<ExternalChanges> getExternalChanges(
@@ -800,7 +801,8 @@ public class IcebergTableFormat implements HoodieTableFormat {
     for (Throwable t = cause; t != null; t = t.getCause() == t ? null : t.getCause()) {
       if (t instanceof CommitStateUnknownException) {
         return new UpdateException(
-            message + ". The outcome of the Iceberg commit is unknown, so the instant is neither"
+            message
+                + ". The outcome of the Iceberg commit is unknown, so the instant is neither"
                 + " retried nor rolled back until the Iceberg table shows whether it landed",
             cause);
       }

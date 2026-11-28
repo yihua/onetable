@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
+ 
 package org.apache.xtable.iceberg;
 
 import java.util.ArrayList;
@@ -38,8 +38,9 @@ import org.apache.xtable.model.metadata.TableSyncMetadata;
  * state the commit was computed from. Such a snapshot carries no XTable metadata. The commit
  * conflicts with one that removed a data file the commit removes or gives a deletion vector, or
  * that added deletes to such a file, since the commit would bring those rows back or lose the
- * deletes; an equality delete conflicts with any commit that removes data files, as the rows it
- * deletes may have moved to the files the commit adds. Appends by other writers do not conflict.
+ * deletes. An equality delete conflicts with any commit, as the rows it deletes may be rewritten
+ * into, or updated in, the data files the commit adds, which it no longer applies to. Appends by
+ * other writers do not conflict.
  *
  * <p>Iceberg's own validations of the commit cover the snapshots committed after the state the
  * commit is staged against, while its transaction retries; this covers the ones before.
@@ -51,19 +52,13 @@ final class ConcurrentForeignCommits {
    * @param staged the table state the commit is staged against
    * @param baseSnapshotId the snapshot the source state of the commit was computed from, which has
    *     to be the staged snapshot or one of its ancestors
-   * @param touched the paths of the data files the commit removes or gives deletion
-   *     vectors, as the table records them
-   * @param removesDataFiles whether the commit removes any data file
+   * @param touched the paths of the data files the commit removes or gives deletion vectors, as the
+   *     table records them
    * @throws ValidationException when a snapshot of another writer conflicts with the commit
    * @throws IllegalStateException when the base snapshot is not in the staged snapshot's ancestry,
    *     as after a rollback of the table or an expiry of the base snapshot
    */
-  static void validate(
-      TableMetadata staged,
-      FileIO io,
-      long baseSnapshotId,
-      Set<String> touched,
-      boolean removesDataFiles) {
+  static void validate(TableMetadata staged, FileIO io, long baseSnapshotId, Set<String> touched) {
     for (Snapshot snapshot : foreignSnapshotsSince(staged, baseSnapshotId)) {
       for (DataFile removed : snapshot.removedDataFiles(io)) {
         if (touched.contains(removed.location())) {
@@ -72,9 +67,7 @@ final class ConcurrentForeignCommits {
       }
       for (DeleteFile added : snapshot.addedDeleteFiles(io)) {
         if (added.content() == FileContent.EQUALITY_DELETES) {
-          if (removesDataFiles) {
-            throw conflict(snapshot, "adds equality delete file " + added.location());
-          }
+          throw conflict(snapshot, "adds equality delete file " + added.location());
         } else if (added.referencedDataFile() == null) {
           if (!touched.isEmpty()) {
             throw conflict(
@@ -100,6 +93,14 @@ final class ConcurrentForeignCommits {
         foreign.add(current);
       }
       current = current.parentId() == null ? null : staged.snapshot(current.parentId());
+    }
+    if (current == null && staged.snapshot(baseSnapshotId) == null) {
+      // Expired, as Hudi's archiver does while a long write runs; the commits since cannot be
+      // checked, so the commit fails as a conflict and its retry starts from the current state.
+      throw new ValidationException(
+          "Cannot check commits of other writers since snapshot %d of table %s, which has been"
+              + " expired",
+          baseSnapshotId, staged.location());
     }
     if (current == null) {
       throw new IllegalStateException(

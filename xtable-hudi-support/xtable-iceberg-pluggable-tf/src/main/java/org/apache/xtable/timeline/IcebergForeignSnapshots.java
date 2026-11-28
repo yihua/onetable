@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
+ 
 package org.apache.xtable.timeline;
 
 import java.util.ArrayList;
@@ -98,10 +98,10 @@ public final class IcebergForeignSnapshots {
 
   /**
    * What the snapshot changes in the table's data or delete files, or empty when it changes
-   * neither. The manifest list says which manifests the snapshot wrote and how many files each
-   * adds or removes, so no manifest is read: a rewrite of the manifests writes manifests that only
-   * carry existing files over. A writer could still drop files by leaving their manifest out
-   * without recording them as removed, which the totals in the snapshot summary then show.
+   * neither. The manifest list says which manifests the snapshot wrote and how many files each adds
+   * or removes, so no manifest is read: a rewrite of the manifests writes manifests that only carry
+   * existing files over. A writer could still drop files by leaving their manifest out without
+   * recording them as removed, which the totals in the snapshot summary then show.
    */
   static Optional<String> dataChange(Table table, Snapshot snapshot) {
     long addedDataFiles = 0;
