@@ -43,12 +43,16 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import org.apache.hadoop.conf.Configuration;
 
+import org.apache.hudi.avro.model.HoodieInstantInfo;
+import org.apache.hudi.avro.model.HoodieRollbackPlan;
 import org.apache.hudi.common.model.HoodieAvroPayload;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieIndexConfig;
@@ -349,6 +353,57 @@ class ITIcebergConcurrentWriters {
         assertEquals(snapshotOfB, after.currentSnapshot().parentId().longValue());
         assertEquals(2L * ROWS - 1, rowCount(after));
       }
+    }
+  }
+
+  /**
+   * A writer that loaded the timeline while another writer's instant was completed in Hudi but not
+   * yet published sees that instant pending. Once the publish lands, a rollback the stale writer
+   * plans for it is refused, before any plan is written.
+   */
+  @Test
+  void aRollbackOfAnInstantPublishedSinceTheTimelineLoadedIsRefused() {
+    String tableName = "concurrent_" + UUID.randomUUID().toString().replace("-", "_");
+    try (TestJavaHudiTable table =
+        create(tableName, HoodieTableType.COPY_ON_WRITE, settings(false, tableName))) {
+      List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(ROWS, true);
+      HoodieActiveTimeline[] stale = new HoodieActiveTimeline[1];
+      IcebergTableFormatWithInterleavedCommits.BEFORE_NEXT_PUBLISH.put(
+          table.getMetaClient().getBasePath().toString(),
+          () ->
+              stale[0] =
+                  HoodieTableMetaClient.reload(table.getMetaClient()).getActiveTimeline());
+      String instant = table.startCommit();
+      table.upsertRecordsWithCommitAlreadyStarted(inserts.subList(0, 2), instant, true);
+      assertTrue(
+          stale[0].filterInflightsAndRequested().containsInstant(instant),
+          "the stale timeline must see the instant pending: " + stale[0].getInstants());
+
+      HoodieRollbackPlan plan =
+          HoodieRollbackPlan.newBuilder()
+              .setInstantToRollback(
+                  HoodieInstantInfo.newBuilder()
+                      .setCommitTime(instant)
+                      .setAction(HoodieTimeline.COMMIT_ACTION)
+                      .build())
+              .setRollbackRequests(Collections.emptyList())
+              .setVersion(1)
+              .build();
+      HoodieInstant rollback =
+          table
+              .getMetaClient()
+              .createNewInstant(
+                  HoodieInstant.State.REQUESTED,
+                  HoodieTimeline.ROLLBACK_ACTION,
+                  table.getWriteClient().createNewInstantTime(false));
+      Throwable refused =
+          assertThrows(
+              IllegalStateException.class,
+              () -> stale[0].saveToRollbackRequested(rollback, plan));
+      assertTrue(refused.getMessage().contains("is recorded by Iceberg snapshot"), refused.getMessage());
+      assertTrue(
+          table.getMetaClient().reloadActiveTimeline().getRollbackTimeline().empty(),
+          "no rollback plan may be written");
     }
   }
 
