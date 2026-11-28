@@ -58,6 +58,7 @@ import org.apache.iceberg.mapping.MappingUtil;
 import org.apache.iceberg.mapping.NameMapping;
 import org.apache.iceberg.mapping.NameMappingParser;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.PropertyUtil;
 
 import org.apache.xtable.conversion.TargetTable;
 import org.apache.xtable.model.InternalTable;
@@ -105,6 +106,15 @@ public class IcebergConversionTarget implements ConversionTarget {
   private Predicate<String> stagedDataFilesWithoutLiveRows;
 
   private boolean stagedRewrite;
+
+  /** Whether the next files diff is validated against commits of other writers. */
+  private boolean stagedConcurrencyValidation;
+
+  /** The snapshot the next files diff was computed from, or null when unknown. */
+  private Long stagedBaseSnapshotId;
+
+  /** Table properties set by the next sync, over the ones it sets by default. */
+  private Map<String, String> stagedTableProperties = Collections.emptyMap();
 
   public IcebergConversionTarget() {}
 
@@ -318,7 +328,9 @@ public class IcebergConversionTarget implements ConversionTarget {
 
     UpdateProperties updateProperties = transaction.updateProperties();
     updateProperties.set(TableSyncMetadata.XTABLE_METADATA, metadata.toJson());
-    if (!table.properties().containsKey(TableProperties.WRITE_DATA_LOCATION)) {
+    stagedTableProperties.forEach(updateProperties::set);
+    if (!table.properties().containsKey(TableProperties.WRITE_DATA_LOCATION)
+        && !stagedTableProperties.containsKey(TableProperties.WRITE_DATA_LOCATION)) {
       // Required for a consistent write location when writing back to the table as Iceberg
       updateProperties.set(TableProperties.WRITE_DATA_LOCATION, basePath);
     }
@@ -395,8 +407,44 @@ public class IcebergConversionTarget implements ConversionTarget {
     this.stagedRewrite = true;
   }
 
+  /**
+   * Validates the next {@link #syncFilesForDiff} against the commits of writers other than XTable:
+   * the ones committed since the given snapshot, from which the source computed the diff, and up to
+   * the snapshot the diff is staged against, see {@link ConcurrentForeignCommits}, and those
+   * committed while the transaction commits, with Iceberg's validations. A conflict fails the sync
+   * with a {@link org.apache.iceberg.exceptions.ValidationException}.
+   *
+   * @param baseSnapshotId the snapshot the source state of the diff was computed from, or null
+   *     when unknown, in which case only the commits during the transaction's commit are checked
+   */
+  public void stageConcurrencyValidation(Long baseSnapshotId) {
+    this.stagedConcurrencyValidation = true;
+    this.stagedBaseSnapshotId = baseSnapshotId;
+  }
+
+  /**
+   * Sets table properties in the next {@link #syncMetadata}, after the sync metadata, overriding
+   * the properties the sync sets by default.
+   */
+  public void stageTableProperties(Map<String, String> properties) {
+    this.stagedTableProperties = properties;
+  }
+
   @Override
   public void syncFilesForDiff(InternalFilesDiff internalFilesDiff) {
+    if (stagedConcurrencyValidation && stagedBaseSnapshotId != null) {
+      Set<String> touched = new HashSet<>();
+      internalFilesDiff.dataFilesRemoved().forEach(file -> touched.add(file.getPhysicalPath()));
+      if (stagedDeletedPositions != null) {
+        touched.addAll(stagedDeletedPositions.keySet());
+      }
+      ConcurrentForeignCommits.validate(
+          ((HasTableOperations) transaction.table()).operations().current(),
+          table.io(),
+          stagedBaseSnapshotId,
+          touched,
+          !internalFilesDiff.dataFilesRemoved().isEmpty());
+    }
     if (stagedRewrite) {
       Set<String> deletionVectorFiles =
           dataFileUpdatesExtractor.applyRewrite(
@@ -424,15 +472,19 @@ public class IcebergConversionTarget implements ConversionTarget {
               stagedPositionsReplaceDeletionVectors,
               stagedDeleteOperation,
               stagedDataFilesWithoutLiveRows,
+              stagedConcurrencyValidation,
               transaction.table().schema(),
               transaction.table().spec(),
               tableSyncMetadata);
       return;
     }
     dataFileUpdatesExtractor.applyDiff(
+        table,
         transaction,
         internalFilesDiff,
         stagedDeleteOperation,
+        stagedDataFilesWithoutLiveRows,
+        stagedConcurrencyValidation,
         transaction.table().schema(),
         transaction.table().spec(),
         tableSyncMetadata);
@@ -547,11 +599,26 @@ public class IcebergConversionTarget implements ConversionTarget {
       resetTransactionState();
       return;
     }
+    // A table that has garbage collection turned off refuses snapshot expiry, which keeps other
+    // engines from deleting files this target's source still uses; this expiry deletes only the
+    // files the target wrote, so it turns the setting on for itself within the transaction, where
+    // no other reader observes it.
+    boolean gcDisabled =
+        !PropertyUtil.propertyAsBoolean(
+            transaction.table().properties(),
+            TableProperties.GC_ENABLED,
+            TableProperties.GC_ENABLED_DEFAULT);
+    if (gcDisabled) {
+      transaction.updateProperties().set(TableProperties.GC_ENABLED, "true").commit();
+    }
     ExpireSnapshots expireSnapshots = transaction.expireSnapshots().deleteWith(this::safeDelete);
     for (Long snapshotId : snapshotIds) {
       expireSnapshots.expireSnapshotId(snapshotId);
     }
     expireSnapshots.commit();
+    if (gcDisabled) {
+      transaction.updateProperties().set(TableProperties.GC_ENABLED, "false").commit();
+    }
     transaction.commitTransaction();
     resetTransactionState();
   }
@@ -566,6 +633,9 @@ public class IcebergConversionTarget implements ConversionTarget {
     stagedDeleteOperation = false;
     stagedDataFilesWithoutLiveRows = null;
     stagedRewrite = false;
+    stagedConcurrencyValidation = false;
+    stagedBaseSnapshotId = null;
+    stagedTableProperties = Collections.emptyMap();
   }
 
   private void rollbackCorruptCommits() {
