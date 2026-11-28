@@ -36,6 +36,7 @@ import lombok.extern.log4j.Log4j2;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
 import org.apache.avro.generic.GenericRecord;
+import org.apache.avro.generic.IndexedRecord;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.avro.AvroParquetReader;
@@ -44,20 +45,27 @@ import org.apache.parquet.hadoop.ParquetReader;
 import org.apache.parquet.hadoop.util.HadoopInputFile;
 
 import org.apache.hudi.common.HoodieTableFormat;
+import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieEmptyRecord;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.StringUtils;
+import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.core.io.storage.HoodieAvroFileReader;
+import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.keygen.KeyGenerator;
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
 import org.apache.hudi.keygen.factory.HoodieAvroKeyGeneratorFactory;
 import org.apache.hudi.storage.StorageConfiguration;
+import org.apache.hudi.storage.StoragePath;
 
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
@@ -124,10 +132,9 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
   @Override
   public Iterator<HoodieRecord> read(
       HoodieTableFormat.ExternalChangeSplit split, StorageConfiguration<?> storageConf) {
-    Configuration conf = new Configuration(storageConf.unwrapAs(Configuration.class));
     return split instanceof AppendSplit
-        ? ((AppendSplit) split).read(conf)
-        : ((DeleteSplit) split).read(conf);
+        ? ((AppendSplit) split).read(storageConf)
+        : ((DeleteSplit) split).read(new Configuration(storageConf.unwrapAs(Configuration.class)));
   }
 
   /** The live rows of a data file another writer appended. */
@@ -152,22 +159,37 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
       this.generatedKeyPrefix = generatedKeyPrefix;
     }
 
-    Iterator<HoodieRecord> read(Configuration conf) {
-      Schema schema = new Schema.Parser().parse(avroSchema);
+    /**
+     * Reads the rows with Hudi's own Parquet reader, which maps the file's lists and field names
+     * onto the table's Avro schema the way it reads Hudi's base files.
+     */
+    Iterator<HoodieRecord> read(StorageConfiguration<?> storageConf) {
+      HoodieSchema schema = HoodieSchema.fromAvroSchema(new Schema.Parser().parse(avroSchema));
       KeyGenerator keyGenerator =
           generatedKeyPrefix == null ? keyGenerator(keyGeneratorProps) : null;
+      StoragePath file = new StoragePath(path);
       List<HoodieRecord> records = new ArrayList<>();
-      long position = 0;
-      for (GenericRecord row : readRows(conf, path, schema)) {
-        long current = position++;
-        if (deletedPositions.contains(current)) {
-          continue;
+      try (HoodieAvroFileReader reader =
+              (HoodieAvroFileReader)
+                  HoodieIOFactory.getIOFactory(HoodieStorageUtils.getStorage(file, storageConf))
+                      .getReaderFactory(HoodieRecord.HoodieRecordType.AVRO)
+                      .getFileReader(new HoodieConfig(), file);
+          ClosableIterator<IndexedRecord> rows = reader.getIndexedRecordIterator(schema, schema)) {
+        long position = 0;
+        while (rows.hasNext()) {
+          GenericRecord row = (GenericRecord) rows.next();
+          long current = position++;
+          if (deletedPositions.contains(current)) {
+            continue;
+          }
+          HoodieKey key =
+              keyGenerator == null
+                  ? new HoodieKey(generatedKeyPrefix + "_" + current, "")
+                  : keyGenerator.getKey(row);
+          records.add(new HoodieAvroIndexedRecord(key, row));
         }
-        HoodieKey key =
-            keyGenerator == null
-                ? new HoodieKey(generatedKeyPrefix + "_" + current, "")
-                : keyGenerator.getKey(row);
-        records.add(new HoodieAvroIndexedRecord(key, row));
+      } catch (IOException e) {
+        throw new ReadException("Failed to read the data file of another writer " + path, e);
       }
       return records.iterator();
     }
@@ -443,6 +465,9 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
   /** The rows of a Parquet file in file order, read with the given schema, or its own. */
   private static List<GenericRecord> readRows(Configuration conf, String path, Schema schema) {
     Configuration readConf = new Configuration(conf);
+    // Iceberg, and Hudi's writer, store lists in the three-level form, which parquet-avro reads
+    // into arrays of the elements only with list element records turned off.
+    readConf.setBoolean("parquet.avro.add-list-element-records", false);
     if (schema != null) {
       AvroReadSupport.setRequestedProjection(readConf, schema);
       AvroReadSupport.setAvroReadSchema(readConf, schema);

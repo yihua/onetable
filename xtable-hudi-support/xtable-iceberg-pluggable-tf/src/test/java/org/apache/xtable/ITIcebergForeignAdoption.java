@@ -46,6 +46,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.apache.hudi.common.model.HoodieAvroPayload;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 
 import org.apache.iceberg.Snapshot;
@@ -66,6 +67,8 @@ class ITIcebergForeignAdoption {
 
   private static Properties adopting() {
     Properties settings = new Properties();
+    settings.setProperty(
+        HoodieTableConfig.TABLE_FORMAT.key(), IcebergTableFormatWithInterleavedCommits.NAME);
     settings.setProperty(IcebergFormatConfig.FORMAT_VERSION, "3");
     settings.setProperty(IcebergForeignWrites.MODE, "adopt");
     settings.setProperty(HudiPositionalDeleteExtractor.UPDATES_AS_DELETES_AND_INSERTS, "true");

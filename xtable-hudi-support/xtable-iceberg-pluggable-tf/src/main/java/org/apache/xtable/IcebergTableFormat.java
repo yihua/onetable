@@ -299,15 +299,29 @@ public class IcebergTableFormat implements HoodieTableFormat {
     HudiIncrementalTableChangeExtractor hudiTableExtractor =
         getHudiTableExtractor(metaClient, viewManager);
     InternalTable internalTable =
-        hudiTableExtractor
-            .getTableExtractor()
-            .table(
-                metaClient,
-                metaClient.getActiveTimeline().filterCompletedInstants().lastInstant().get());
+        hudiTableExtractor.getTableExtractor().table(metaClient, lastHudiInstant(metaClient));
     List<HoodieInstant> archived = archivedInstants.get();
     dropTagsOfDeletedSavepoints(metaClient);
     archiveInstants(metaClient, internalTable, archived);
     requireArchivedCommitsCompactedInMetadataTable(engineContext, metaClient, archived);
+  }
+
+  /**
+   * The latest completed instant Hudi wrote, which carries the table's schema; an instant that
+   * stands for a snapshot of another writer carries none.
+   */
+  private static HoodieInstant lastHudiInstant(HoodieTableMetaClient metaClient) {
+    HoodieTimeline completed = metaClient.getActiveTimeline().filterCompletedInstants();
+    List<HoodieInstant> instants = completed.getInstants();
+    for (int i = instants.size() - 1; i >= 0; i--) {
+      HoodieInstant instant = instants.get(i);
+      if (!(metaClient.getActiveTimeline() instanceof IcebergActiveTimeline)
+          || !((IcebergActiveTimeline) metaClient.getActiveTimeline())
+              .isForeignSnapshotInstant(instant)) {
+        return instant;
+      }
+    }
+    return completed.lastInstant().get();
   }
 
   /**

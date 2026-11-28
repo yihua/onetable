@@ -259,7 +259,7 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
     Long snapshotId = foreignSnapshotId(instant);
     return snapshotId == null
         ? super.getInstantDetails(instant)
-        : Option.of(foreignSnapshotCommitMetadata(snapshotId));
+        : Option.of(foreignSnapshotCommitMetadata(instant, snapshotId));
   }
 
   @Override
@@ -267,12 +267,37 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
     Long snapshotId = foreignSnapshotId(instant);
     return snapshotId == null
         ? super.getContentStream(instant)
-        : new ByteArrayInputStream(foreignSnapshotCommitMetadata(snapshotId));
+        : new ByteArrayInputStream(foreignSnapshotCommitMetadata(instant, snapshotId));
   }
 
   @Override
   public boolean isEmpty(HoodieInstant instant) {
     return foreignSnapshotId(instant) == null && super.isEmpty(instant);
+  }
+
+  private String schemaOfLatestHudiCommitBefore(HoodieInstant instant) {
+    List<HoodieInstant> commits = getCommitsTimeline().filterCompletedInstants().getInstants();
+    for (int i = commits.size() - 1; i >= 0; i--) {
+      HoodieInstant commit = commits.get(i);
+      if (commit.requestedTime().compareTo(instant.requestedTime()) >= 0
+          || foreignSnapshotId(commit) != null) {
+        continue;
+      }
+      try {
+        String schema = readCommitMetadata(commit).getMetadata(HoodieCommitMetadata.SCHEMA_KEY);
+        if (schema != null && !schema.isEmpty()) {
+          return schema;
+        }
+      } catch (IOException e) {
+        throw new HoodieIOException("Unable to read the commit metadata of " + commit, e);
+      }
+    }
+    return null;
+  }
+
+  /** Whether the instant stands for a snapshot of another writer rather than a Hudi commit. */
+  public boolean isForeignSnapshotInstant(HoodieInstant instant) {
+    return foreignSnapshotId(instant) != null;
   }
 
   private Long foreignSnapshotId(HoodieInstant instant) {
@@ -281,10 +306,18 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
         : foreignSnapshotIds.get(instantKey(instant));
   }
 
-  private byte[] foreignSnapshotCommitMetadata(long snapshotId) {
+  /**
+   * An empty commit that carries the schema of the latest Hudi commit before it, so that resolving
+   * the table's schema from the timeline never falls back to reading a data file.
+   */
+  private byte[] foreignSnapshotCommitMetadata(HoodieInstant instant, long snapshotId) {
     HoodieCommitMetadata commitMetadata = new HoodieCommitMetadata();
     commitMetadata.setOperationType(WriteOperationType.UNKNOWN);
     commitMetadata.addMetadata(FOREIGN_SNAPSHOT_ID, String.valueOf(snapshotId));
+    String schema = schemaOfLatestHudiCommitBefore(instant);
+    if (schema != null) {
+      commitMetadata.addMetadata(HoodieCommitMetadata.SCHEMA_KEY, schema);
+    }
     try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
       metaClient.getCommitMetadataSerDe().getInstantWriter(commitMetadata).get().writeToStream(out);
       return out.toByteArray();
