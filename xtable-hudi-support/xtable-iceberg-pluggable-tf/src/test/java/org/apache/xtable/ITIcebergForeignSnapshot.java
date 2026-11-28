@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
+ 
 package org.apache.xtable;
 
 import static org.apache.xtable.IcebergTableAssertions.assertNothingPending;
@@ -55,7 +55,8 @@ import org.apache.xtable.timeline.IcebergSnapshotInstants;
  * A snapshot committed through the Iceberg API by another writer (for example an external
  * maintenance job) has no XTable metadata in its summary and records no Hudi instant. Loading the
  * timeline, writing and archiving tolerate one that changes no data or delete files. One that does
- * refuses Hudi writes, before they touch data, until the Iceberg table is rolled back to its parent.
+ * refuses Hudi writes, before they touch data, until the Iceberg table is rolled back to its
+ * parent.
  */
 class ITIcebergForeignSnapshot {
   @TempDir public static Path tempDir;
@@ -77,11 +78,7 @@ class ITIcebergForeignSnapshot {
       // Reloading the timeline reads every Iceberg snapshot; it must not fail on the foreign one
       // and must still surface the instant that the plugin committed, once.
       List<HoodieInstant> completed =
-          table
-              .getMetaClient()
-              .reloadActiveTimeline()
-              .filterCompletedInstants()
-              .getInstants();
+          table.getMetaClient().reloadActiveTimeline().filterCompletedInstants().getInstants();
       assertEquals(
           1,
           completed.stream().filter(i -> i.requestedTime().equals(commitInstant)).count(),
@@ -112,7 +109,8 @@ class ITIcebergForeignSnapshot {
       long insertSnapshotId = icebergTable(table.getBasePath()).currentSnapshot().snapshotId();
       long foreignSnapshotId = commitForeignSnapshot(table.getBasePath());
       table.upsertRecords(inserts, true);
-      long firstSnapshotAfterForeign = icebergTable(table.getBasePath()).currentSnapshot().snapshotId();
+      long firstSnapshotAfterForeign =
+          icebergTable(table.getBasePath()).currentSnapshot().snapshotId();
       for (int i = 0; i < 4; i++) {
         table.upsertRecords(inserts, true);
       }
@@ -165,22 +163,26 @@ class ITIcebergForeignSnapshot {
             HoodieTableType.COPY_ON_WRITE)) {
       List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(10, true);
       long hudiSnapshotId = icebergTable(table.getBasePath()).currentSnapshot().snapshotId();
-      List<String> completedBefore = completedCommitTimes(reconstructedTimeline(table.getBasePath()));
+      List<String> completedBefore =
+          completedCommitTimes(reconstructedTimeline(table.getBasePath()));
       long foreignSnapshotId = commitForeignFileDelete(table.getBasePath());
 
       // Reads go on: the timeline loads with the same completed commits and nothing pending.
-      assertEquals(completedBefore, completedCommitTimes(reconstructedTimeline(table.getBasePath())));
+      assertEquals(
+          completedBefore, completedCommitTimes(reconstructedTimeline(table.getBasePath())));
       assertNothingPending(reconstructedTimeline(table.getBasePath()));
 
       String message =
           refusalMessage(
-              assertThrows(Exception.class, () -> table.upsertRecords(inserts.subList(0, 2), true)));
+              assertThrows(
+                  Exception.class, () -> table.upsertRecords(inserts.subList(0, 2), true)));
       assertTrue(message.contains("Iceberg snapshot " + foreignSnapshotId), message);
       assertTrue(message.contains("removes 1 data file (operation delete)"), message);
       assertTrue(message.contains("rollbackTo(" + hudiSnapshotId + ")"), message);
       // The refused write left no instant and no snapshot behind.
       assertNothingPending(reconstructedTimeline(table.getBasePath()));
-      assertEquals(completedBefore, completedCommitTimes(reconstructedTimeline(table.getBasePath())));
+      assertEquals(
+          completedBefore, completedCommitTimes(reconstructedTimeline(table.getBasePath())));
       assertEquals(
           foreignSnapshotId, icebergTable(table.getBasePath()).currentSnapshot().snapshotId());
 
@@ -231,7 +233,8 @@ class ITIcebergForeignSnapshot {
       table.upsertRecords(inserts.subList(0, 2), true);
       assertNothingPending(reconstructedTimeline(table.getBasePath()));
       assertTrue(
-          !completedCommitTimes(reconstructedTimeline(table.getBasePath())).contains(commitInstant));
+          !completedCommitTimes(reconstructedTimeline(table.getBasePath()))
+              .contains(commitInstant));
       assertEquals(10, icebergRowCount(table.getBasePath()));
     }
   }

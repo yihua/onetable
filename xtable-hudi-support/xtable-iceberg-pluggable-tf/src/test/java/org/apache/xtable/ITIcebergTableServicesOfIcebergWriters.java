@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
+ 
 package org.apache.xtable;
 
 import static org.apache.xtable.IcebergTableAssertions.assertNothingPending;
@@ -35,14 +35,13 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
+import org.apache.spark.sql.SparkSession;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
-
-import org.apache.spark.sql.SparkSession;
 
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.HoodieAvroPayload;
@@ -64,8 +63,8 @@ import org.apache.iceberg.spark.actions.SparkActions;
  * Iceberg's own table services run on a table the format writes. Hudi owns file deletion and
  * snapshot expiry, so the format turns garbage collection off and Iceberg's snapshot expiry and
  * orphan file removal refuse to run, while the format's own expiry still runs, without another
- * reader ever seeing garbage collection on. Rewrites that change no rows are tolerated; a rewrite of
- * data files is not adopted yet and refuses Hudi writes until the table is rolled back.
+ * reader ever seeing garbage collection on. Rewrites that change no rows are tolerated; a rewrite
+ * of data files is not adopted yet and refuses Hudi writes until the table is rolled back.
  */
 class ITIcebergTableServicesOfIcebergWriters {
   @TempDir public static Path tempDir;
@@ -230,7 +229,8 @@ class ITIcebergTableServicesOfIcebergWriters {
           "[T3.3-PROBE] orphan file removal would delete %s; inflight write %s, file group whose"
               + " rows were all deleted written by %s%n",
           orphans, inflight, fullyDeletedFileGroupCommit);
-      assertFalse(orphans.stream().anyMatch(path -> path.contains("/.hoodie/")), orphans.toString());
+      assertFalse(
+          orphans.stream().anyMatch(path -> path.contains("/.hoodie/")), orphans.toString());
     }
   }
 

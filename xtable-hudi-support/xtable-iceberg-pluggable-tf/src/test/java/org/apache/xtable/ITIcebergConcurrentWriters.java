@@ -15,7 +15,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
+ 
 package org.apache.xtable;
 
 import static org.apache.xtable.IcebergTableAssertions.icebergTable;
@@ -35,13 +35,12 @@ import java.util.stream.StreamSupport;
 
 import lombok.SneakyThrows;
 
+import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
-
-import org.apache.hadoop.conf.Configuration;
 
 import org.apache.hudi.avro.model.HoodieInstantInfo;
 import org.apache.hudi.avro.model.HoodieRollbackPlan;
@@ -283,7 +282,8 @@ class ITIcebergConcurrentWriters {
           assertThrows(
               Throwable.class,
               () ->
-                  table.upsertRecordsWithCommitAlreadyStarted(inserts.subList(0, 2), instant, true));
+                  table.upsertRecordsWithCommitAlreadyStarted(
+                      inserts.subList(0, 2), instant, true));
       assertTrue(hasCause(failure, CommitStateUnknownException.class), failure.toString());
       assertTrue(
           !hasCause(failure, HoodieWriteConflictException.class),
@@ -323,8 +323,7 @@ class ITIcebergConcurrentWriters {
     String tableName = "concurrent_" + UUID.randomUUID().toString().replace("-", "_");
     Properties settings = settings(false, tableName);
     settings.setProperty("hoodie.parquet.small.file.limit", "0");
-    try (TestJavaHudiTable writerA =
-        create(tableName, HoodieTableType.COPY_ON_WRITE, settings)) {
+    try (TestJavaHudiTable writerA = create(tableName, HoodieTableType.COPY_ON_WRITE, settings)) {
       List<HoodieRecord<HoodieAvroPayload>> inserts = writerA.insertRecords(ROWS, true);
       String baseFileOfA = onlyBaseFile(writerA);
       String basePath = writerA.getBasePath();
@@ -370,9 +369,7 @@ class ITIcebergConcurrentWriters {
       HoodieActiveTimeline[] stale = new HoodieActiveTimeline[1];
       IcebergTableFormatWithInterleavedCommits.BEFORE_NEXT_PUBLISH.put(
           table.getMetaClient().getBasePath().toString(),
-          () ->
-              stale[0] =
-                  HoodieTableMetaClient.reload(table.getMetaClient()).getActiveTimeline());
+          () -> stale[0] = HoodieTableMetaClient.reload(table.getMetaClient()).getActiveTimeline());
       String instant = table.startCommit();
       table.upsertRecordsWithCommitAlreadyStarted(inserts.subList(0, 2), instant, true);
       assertTrue(
@@ -398,13 +395,104 @@ class ITIcebergConcurrentWriters {
                   table.getWriteClient().createNewInstantTime(false));
       Throwable refused =
           assertThrows(
-              IllegalStateException.class,
-              () -> stale[0].saveToRollbackRequested(rollback, plan));
-      assertTrue(refused.getMessage().contains("is recorded by Iceberg snapshot"), refused.getMessage());
+              IllegalStateException.class, () -> stale[0].saveToRollbackRequested(rollback, plan));
+      assertTrue(
+          refused.getMessage().contains("is recorded by Iceberg snapshot"), refused.getMessage());
       assertTrue(
           table.getMetaClient().reloadActiveTimeline().getRollbackTimeline().empty(),
           "no rollback plan may be written");
     }
+  }
+
+  /**
+   * A merge-on-read update writes the new version of a row to a new data file, which an equality
+   * delete committed by another writer before it does not apply to. The update's publish fails on
+   * that delete instead of keeping a row the other writer deleted.
+   */
+  @Test
+  void aMergeOnReadUpdateFailsOnAForeignEqualityDelete() {
+    String tableName = "concurrent_" + UUID.randomUUID().toString().replace("-", "_");
+    try (TestJavaHudiTable table =
+        create(tableName, HoodieTableType.MERGE_ON_READ, settings(false, tableName))) {
+      List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(ROWS, true);
+      String basePath = table.getBasePath();
+      long[] foreign = new long[1];
+      IcebergTableFormatWithInterleavedCommits.BEFORE_NEXT_PUBLISH.put(
+          table.getMetaClient().getBasePath().toString(),
+          () -> foreign[0] = commitForeignEqualityDelete(icebergTable(basePath)));
+      Throwable failure =
+          assertThrows(Throwable.class, () -> table.upsertRecords(inserts.subList(0, 1), true));
+      assertTrue(hasCause(failure, HoodieWriteConflictException.class), failure.toString());
+      assertEquals(foreign[0], icebergTable(basePath).currentSnapshot().snapshotId());
+    }
+  }
+
+  /**
+   * A merge-on-read delete of every row of a data file removes the file. Another writer's update of
+   * one of its rows, a deletion vector on the file and an append of the new version, that lands
+   * while the delete's Iceberg commit retries fails the delete, rather than leaving the new
+   * versions of rows the delete removed.
+   */
+  @Test
+  void aDeleteOfAWholeFileFailsOnAForeignUpdateDuringTheIcebergRetry() {
+    String tableName = "concurrent_" + UUID.randomUUID().toString().replace("-", "_");
+    Properties settings = settings(true, tableName);
+    try (TestJavaHudiTable table = create(tableName, HoodieTableType.MERGE_ON_READ, settings)) {
+      Supplier<Table> iceberg = icebergTableSupplier(settings, tableName, table.getBasePath());
+      List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(ROWS, true);
+      String baseFile = onlyBaseFile(table);
+      long[] foreign = new long[1];
+      IcebergTableFormatWithInterleavedCommits.BEFORE_NEXT_PUBLISH.put(
+          table.getMetaClient().getBasePath().toString(),
+          () ->
+              InterleavingInMemoryCatalog.BEFORE_NEXT_COMMIT.put(
+                  tableName,
+                  () -> {
+                    commitForeignDelete(iceberg.get(), baseFile, null, 0);
+                    foreign[0] = commitForeignMetadataOnlyAppend(iceberg.get());
+                  }));
+      Throwable failure = assertThrows(Throwable.class, () -> table.deleteRecords(inserts, true));
+      assertTrue(hasCause(failure, HoodieWriteConflictException.class), failure.toString());
+      assertEquals(foreign[0], iceberg.get().currentSnapshot().snapshotId());
+    }
+  }
+
+  /**
+   * Records, through the Iceberg API, an equality delete file of another writer; only its metadata.
+   */
+  private static long commitForeignEqualityDelete(Table icebergTable) {
+    int keyField = icebergTable.schema().findField("key").fieldId();
+    icebergTable
+        .newRowDelta()
+        .addDeletes(
+            org.apache.iceberg.FileMetadata.deleteFileBuilder(icebergTable.spec())
+                .ofEqualityDeletes(keyField)
+                .withPath(
+                    icebergTable.location() + "/iceberg-data/eq-" + UUID.randomUUID() + ".parquet")
+                .withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(100)
+                .withRecordCount(1)
+                .build())
+        .commit();
+    icebergTable.refresh();
+    return icebergTable.currentSnapshot().snapshotId();
+  }
+
+  /** Records, through the Iceberg API, an append of another writer; only its metadata. */
+  private static long commitForeignMetadataOnlyAppend(Table icebergTable) {
+    icebergTable
+        .newFastAppend()
+        .appendFile(
+            org.apache.iceberg.DataFiles.builder(icebergTable.spec())
+                .withPath(
+                    icebergTable.location() + "/iceberg-data/new-" + UUID.randomUUID() + ".parquet")
+                .withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(100)
+                .withRecordCount(1)
+                .build())
+        .commit();
+    icebergTable.refresh();
+    return icebergTable.currentSnapshot().snapshotId();
   }
 
   static Stream<Arguments> tableTypes() {

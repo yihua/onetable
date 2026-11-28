@@ -67,7 +67,8 @@ class ITIcebergSavepointArchival {
       table.getWriteClient().savepoint(savepointed, "user", "pin the first commit");
       String tag = IcebergTableFormat.savepointTag(savepointed);
       Table tagged = icebergTable(table.getBasePath());
-      assertTrue(tagged.refs().containsKey(tag), "the savepoint must tag its snapshot: " + tagged.refs());
+      assertTrue(
+          tagged.refs().containsKey(tag), "the savepoint must tag its snapshot: " + tagged.refs());
       assertEquals(
           HoodieTimeline.SAVEPOINT_ACTION,
           IcebergSnapshotInstants.recordedInstant(
