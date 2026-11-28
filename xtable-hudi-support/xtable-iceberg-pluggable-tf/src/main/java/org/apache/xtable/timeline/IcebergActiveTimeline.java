@@ -124,6 +124,7 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
    */
   @Override
   public void saveToRollbackRequested(HoodieInstant instant, HoodieRollbackPlan metadata) {
+    refuseRollbackOfAPublishedInstant(metadata);
     if (expiredHistoryKeys != null && metadata.getInstantToRollback() != null) {
       String key =
           metadata.getInstantToRollback().getCommitTime()
@@ -139,6 +140,49 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
       }
     }
     super.saveToRollbackRequested(instant, metadata);
+  }
+
+  /**
+   * An instant this timeline reports pending, because no snapshot recorded it when the timeline was
+   * loaded, can have been published since: its writer was slow, or its Iceberg commit failed with
+   * an unknown outcome and in fact landed. Rolling it back would delete the files of a commit
+   * Iceberg readers already see, so the rollback is refused before its plan is written.
+   */
+  private void refuseRollbackOfAPublishedInstant(HoodieRollbackPlan metadata) {
+    if (metaClient == null || metadata.getInstantToRollback() == null) {
+      return;
+    }
+    String commitTime = metadata.getInstantToRollback().getCommitTime();
+    String action = metadata.getInstantToRollback().getAction();
+    boolean completedHere =
+        getInstantsAsStream()
+            .anyMatch(
+                i ->
+                    i.isCompleted()
+                        && i.requestedTime().equals(commitTime)
+                        && i.getAction().equals(action));
+    if (completedHere) {
+      return;
+    }
+    IcebergTableManager icebergTableManager =
+        IcebergTableManager.of((Configuration) metaClient.getStorageConf().unwrap());
+    IcebergFormatConfig formatConfig = IcebergFormatConfig.of(metaClient);
+    if (!formatConfig.tableExists(icebergTableManager, metaClient)) {
+      return;
+    }
+    Table icebergTable = formatConfig.getTable(icebergTableManager, metaClient);
+    for (Snapshot snapshot : IcebergSnapshotInstants.recordedAncestorsOldestFirst(icebergTable)) {
+      HoodieInstant recorded =
+          IcebergSnapshotInstants.recordedInstant(snapshot, metaClient.getInstantGenerator());
+      if (recorded.requestedTime().equals(commitTime) && recorded.getAction().equals(action)) {
+        throw new IllegalStateException(
+            String.format(
+                "Instant %s of table %s is recorded by Iceberg snapshot %d, so it completed after"
+                    + " this writer loaded the timeline; it is not rolled back. Reload the table"
+                    + " and retry",
+                commitTime, metaClient.getTableConfig().getTableName(), snapshot.snapshotId()));
+      }
+    }
   }
 
   /**

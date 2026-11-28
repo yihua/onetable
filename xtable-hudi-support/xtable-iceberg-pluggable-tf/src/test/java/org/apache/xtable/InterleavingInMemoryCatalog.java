@@ -42,6 +42,9 @@ public class InterleavingInMemoryCatalog extends InMemoryCatalog {
   /** Keyed by the table name. */
   static final Map<String, Runnable> BEFORE_NEXT_COMMIT = new ConcurrentHashMap<>();
 
+  /** Runs after the table's next commit landed, keyed by the table name; it may throw. */
+  static final Map<String, Runnable> AFTER_NEXT_COMMIT = new ConcurrentHashMap<>();
+
   @Override
   public void initialize(String name, Map<String, String> properties) {
     super.initialize(name, properties);
@@ -69,6 +72,10 @@ public class InterleavingInMemoryCatalog extends InMemoryCatalog {
           hook.run();
         }
         delegate.commit(base, metadata);
+        Runnable after = AFTER_NEXT_COMMIT.remove(tableIdentifier.name());
+        if (after != null) {
+          after.run();
+        }
       }
 
       @Override

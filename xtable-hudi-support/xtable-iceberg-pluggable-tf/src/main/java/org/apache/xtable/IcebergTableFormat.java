@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -61,13 +62,19 @@ import org.apache.hudi.common.table.timeline.TimelineFactory;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieArchivalConfig;
+import org.apache.hudi.exception.HoodieWriteConflictException;
 import org.apache.hudi.keygen.constant.KeyGeneratorType;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.TableMetadataFactory;
 import org.apache.hudi.storage.StoragePath;
 
+import org.apache.iceberg.ManageSnapshots;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
+import org.apache.iceberg.exceptions.ValidationException;
 
 import org.apache.xtable.conversion.ConversionTargetFactory;
 import org.apache.xtable.conversion.SourceTable;
@@ -112,6 +119,22 @@ public class IcebergTableFormat implements HoodieTableFormat {
    * as is. See {@code CustomAvroKeyGenerator.PartitionKeyType} in Hudi.
    */
   private static final String CUSTOM_KEY_GENERATOR_SIMPLE_PARTITION_TYPE = "SIMPLE";
+
+  /**
+   * The commit metadata key of the Iceberg snapshot a Hudi write computed its changes from, the
+   * snapshot current when the write started. The write's publish fails on a commit of another
+   * Iceberg writer since then that conflicts with it.
+   */
+  public static final String BASE_SNAPSHOT_ID = "xtable.base-snapshot-id";
+
+  /**
+   * Where writers other than Hudi place the data files of a table this format creates: a sibling of
+   * Hudi's partition directories that Hudi's file listing never takes for a partition, as it holds
+   * no partition metadata.
+   */
+  static final String FOREIGN_DATA_DIRECTORY = "iceberg-data";
+
+  private static final String SAVEPOINT_TAG_PREFIX = "hudi-savepoint-";
 
   private transient TableFormatSync tableFormatSync;
 
@@ -178,7 +201,31 @@ public class IcebergTableFormat implements HoodieTableFormat {
         false,
         deleteOperation,
         positionalDeletes::holdsNoLiveRows,
-        rewrite);
+        rewrite,
+        true,
+        baseSnapshotId(commitMetadata, metaClient));
+  }
+
+  /**
+   * The snapshot the commit's changes were computed from: the one the write recorded when it
+   * started, or else the newest snapshot that records a Hudi instant, which is the state Hudi saw
+   * as long as no writer published on top of a snapshot of another writer meanwhile. Null when the
+   * table has no snapshot yet.
+   */
+  private static Long baseSnapshotId(
+      HoodieCommitMetadata commitMetadata, HoodieTableMetaClient metaClient) {
+    String recorded = commitMetadata.getMetadata(BASE_SNAPSHOT_ID);
+    if (recorded != null && !recorded.isEmpty()) {
+      return Long.parseLong(recorded);
+    }
+    if (!icebergTableExists(metaClient)) {
+      return null;
+    }
+    List<Snapshot> recordedAncestors =
+        IcebergSnapshotInstants.recordedAncestorsOldestFirst(icebergTable(metaClient));
+    return recordedAncestors.isEmpty()
+        ? null
+        : recordedAncestors.get(recordedAncestors.size() - 1).snapshotId();
   }
 
   /**
@@ -205,6 +252,40 @@ public class IcebergTableFormat implements HoodieTableFormat {
     HudiIncrementalTableChangeExtractor hudiTableExtractor =
         getHudiTableExtractor(metaClient, viewManager);
     completeInstant(metaClient, hudiTableExtractor.extractTableChanges(completedInstant));
+    dropTagsOfDeletedSavepoints(metaClient);
+  }
+
+  /** The name of the Iceberg tag that marks the snapshot of a Hudi savepoint. */
+  static String savepointTag(String savepointTime) {
+    return SAVEPOINT_TAG_PREFIX + savepointTime;
+  }
+
+  /**
+   * Hudi tells a table format about a new savepoint but not about a deleted one, so the tags of
+   * savepoints no longer on the timeline are dropped as the table is cleaned and archived, before
+   * the snapshots they kept can expire.
+   */
+  private static void dropTagsOfDeletedSavepoints(HoodieTableMetaClient metaClient) {
+    Table table = icebergTable(metaClient);
+    Set<String> savepoints =
+        metaClient
+            .reloadActiveTimeline()
+            .getSavePointTimeline()
+            .filterCompletedInstants()
+            .getInstantsAsStream()
+            .map(instant -> savepointTag(instant.requestedTime()))
+            .collect(Collectors.toSet());
+    List<String> stale =
+        table.refs().entrySet().stream()
+            .filter(ref -> ref.getValue().isTag())
+            .map(Map.Entry::getKey)
+            .filter(name -> name.startsWith(SAVEPOINT_TAG_PREFIX) && !savepoints.contains(name))
+            .collect(Collectors.toList());
+    if (!stale.isEmpty()) {
+      ManageSnapshots manageSnapshots = table.manageSnapshots();
+      stale.forEach(manageSnapshots::removeTag);
+      manageSnapshots.commit();
+    }
   }
 
   @Override
@@ -222,6 +303,7 @@ public class IcebergTableFormat implements HoodieTableFormat {
                 metaClient,
                 metaClient.getActiveTimeline().filterCompletedInstants().lastInstant().get());
     List<HoodieInstant> archived = archivedInstants.get();
+    dropTagsOfDeletedSavepoints(metaClient);
     archiveInstants(metaClient, internalTable, archived);
     requireArchivedCommitsCompactedInMetadataTable(engineContext, metaClient, archived);
   }
@@ -386,7 +468,9 @@ public class IcebergTableFormat implements HoodieTableFormat {
           true,
           false,
           positionalDeletes::holdsNoLiveRows,
-          false);
+          false,
+          false,
+          null);
     } else {
       completeInstant(metaClient, changes);
     }
@@ -481,6 +565,51 @@ public class IcebergTableFormat implements HoodieTableFormat {
     HudiIncrementalTableChangeExtractor hudiTableExtractor =
         getHudiTableExtractor(metaClient, viewManager);
     completeInstant(metaClient, hudiTableExtractor.extractTableChanges(instant));
+    tagSavepoint(metaClient, instant);
+  }
+
+  /**
+   * Tags the snapshot of a savepoint, so that Iceberg readers can travel to it by name and no
+   * expiry removes it while the savepoint exists.
+   */
+  private static void tagSavepoint(HoodieTableMetaClient metaClient, HoodieInstant savepoint) {
+    Table table = icebergTable(metaClient);
+    List<Snapshot> ancestors = IcebergSnapshotInstants.recordedAncestorsOldestFirst(table);
+    for (int i = ancestors.size() - 1; i >= 0; i--) {
+      HoodieInstant recorded =
+          IcebergSnapshotInstants.recordedInstant(ancestors.get(i), metaClient.getInstantGenerator());
+      if (HoodieTimeline.SAVEPOINT_ACTION.equals(recorded.getAction())
+          && recorded.requestedTime().equals(savepoint.requestedTime())) {
+        String tag = savepointTag(savepoint.requestedTime());
+        ManageSnapshots manageSnapshots = table.manageSnapshots();
+        if (table.refs().containsKey(tag)) {
+          manageSnapshots.replaceTag(tag, ancestors.get(i).snapshotId());
+        } else {
+          manageSnapshots.createTag(tag, ancestors.get(i).snapshotId());
+        }
+        manageSnapshots.commit();
+        return;
+      }
+    }
+  }
+
+  /**
+   * Reports the Iceberg snapshot current at the start of a write as the state the write is computed
+   * against, which Hudi keeps in the write's commit metadata, see {@link #BASE_SNAPSHOT_ID}. A table
+   * written by several writers at once also has its concurrency settings checked here, the first
+   * point the format sees the writer's configuration.
+   */
+  @Override
+  public Option<ExternalChanges> getExternalChanges(
+      HoodieEngineContext engineContext,
+      HoodieTableMetaClient metaClient,
+      TypedProperties writeProps) {
+    Table table = icebergTableExists(metaClient) ? icebergTable(metaClient) : null;
+    if (IcebergForeignWrites.mode(metaClient.getTableConfig().getProps(), writeProps)
+        == IcebergForeignWrites.Mode.ADOPT) {
+      IcebergForeignWrites.requireConcurrentWriteSettings(metaClient, writeProps, table);
+    }
+    return Option.of(IcebergForeignWrites.baseState(table));
   }
 
   @Override
@@ -494,7 +623,7 @@ public class IcebergTableFormat implements HoodieTableFormat {
   }
 
   private void completeInstant(HoodieTableMetaClient metaClient, IncrementalTableChanges changes) {
-    completeInstant(metaClient, changes, null, false, false, null, false);
+    completeInstant(metaClient, changes, null, false, false, null, false, false, null);
   }
 
   /**
@@ -509,6 +638,10 @@ public class IcebergTableFormat implements HoodieTableFormat {
    *     there is none
    * @param rewrite whether the instant rewrites base files without changing any row, which Iceberg
    *     publishes as a replace
+   * @param validateConcurrentCommits whether the commit is validated against the commits of other
+   *     Iceberg writers, see {@link IcebergConversionTarget#stageConcurrencyValidation}
+   * @param baseSnapshotId the snapshot the commit's changes were computed from, or null when the
+   *     table had none
    */
   private void completeInstant(
       HoodieTableMetaClient metaClient,
@@ -517,8 +650,14 @@ public class IcebergTableFormat implements HoodieTableFormat {
       boolean replaceDeletionVectors,
       boolean deleteOperation,
       Predicate<String> withoutLiveRows,
-      boolean rewrite) {
+      boolean rewrite,
+      boolean validateConcurrentCommits,
+      Long baseSnapshotId) {
     IcebergConversionTarget target = getIcebergConversionTarget(metaClient);
+    target.stageTableProperties(tableProperties(metaClient, target));
+    if (validateConcurrentCommits) {
+      target.stageConcurrencyValidation(baseSnapshotId);
+    }
     if (withoutLiveRows != null) {
       target.stageDataFilesWithoutLiveRows(withoutLiveRows);
     }
@@ -560,6 +699,27 @@ public class IcebergTableFormat implements HoodieTableFormat {
       throw new UpdateException("Failed to update iceberg metadata", e);
     }
     failUnlessSynced(results);
+  }
+
+  /**
+   * The properties every sync sets on the Iceberg table. Garbage collection is off, so Iceberg's
+   * snapshot expiry and orphan file removal refuse to run: Iceberg does not reference every file
+   * Hudi still uses, such as base files without rows, base files whose rows a delete removed and
+   * the files of pending instants, and either would delete them. Hudi's cleaner and archiver do
+   * those jobs, and the format's own expiry turns garbage collection on only within its own
+   * transaction. A table the format creates places the data files of other writers outside Hudi's
+   * partition directories.
+   */
+  private static Map<String, String> tableProperties(
+      HoodieTableMetaClient metaClient, IcebergConversionTarget target) {
+    Map<String, String> properties = new HashMap<>();
+    properties.put(TableProperties.GC_ENABLED, "false");
+    if (!target.getTableMetadata().isPresent()) {
+      properties.put(
+          TableProperties.WRITE_DATA_LOCATION,
+          new StoragePath(metaClient.getBasePath(), FOREIGN_DATA_DIRECTORY).toString());
+    }
+    return properties;
   }
 
   /**
@@ -619,9 +779,38 @@ public class IcebergTableFormat implements HoodieTableFormat {
             status == null || status.getErrorDetails() == null
                 ? "no error details"
                 : status.getErrorDetails().getErrorMessage();
-        throw new UpdateException("Failed to record the instant in Iceberg: " + detail);
+        Throwable cause =
+            status == null || status.getErrorDetails() == null
+                ? null
+                : status.getErrorDetails().getCause();
+        throw failure("Failed to record the instant in Iceberg: " + detail, cause);
       }
     }
+  }
+
+  /**
+   * A commit that failed because another writer committed a conflicting change, or because others
+   * kept committing until Iceberg gave up retrying, fails as a Hudi write conflict: the instant
+   * stays pending, is rolled back as a failed write, and a write that retries on conflicts runs
+   * again on the new state. A commit whose outcome is unknown may have landed, so retrying it could
+   * write its rows twice; it fails as any other error, and the next load of the timeline decides
+   * from the Iceberg table whether the instant completed.
+   */
+  static RuntimeException failure(String message, Throwable cause) {
+    for (Throwable t = cause; t != null; t = t.getCause() == t ? null : t.getCause()) {
+      if (t instanceof CommitStateUnknownException) {
+        return new UpdateException(
+            message + ". The outcome of the Iceberg commit is unknown, so the instant is neither"
+                + " retried nor rolled back until the Iceberg table shows whether it landed",
+            cause);
+      }
+    }
+    for (Throwable t = cause; t != null; t = t.getCause() == t ? null : t.getCause()) {
+      if (t instanceof ValidationException || t instanceof CommitFailedException) {
+        return new HoodieWriteConflictException(message, cause);
+      }
+    }
+    return cause == null ? new UpdateException(message) : new UpdateException(message, cause);
   }
 
   private void archiveInstants(

@@ -35,6 +35,7 @@ import java.util.stream.StreamSupport;
 
 import lombok.SneakyThrows;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -48,6 +49,7 @@ import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
@@ -68,6 +70,7 @@ import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.deletes.BaseDVFileWriter;
 import org.apache.iceberg.deletes.DVFileWriter;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.apache.iceberg.io.CloseableIterable;
@@ -177,8 +180,227 @@ class ITIcebergConcurrentWriters {
     }
   }
 
+  /**
+   * An append by another Iceberg writer lands while a Hudi upsert of other data files publishes.
+   * Neither conflicts with the other, so both commit, Hudi's on top of the append. Hudi does not
+   * adopt appends yet, so the next Hudi write is refused until the append is rolled back.
+   */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("tableTypes")
+  void aForeignAppendRacingAHudiWriteOfOtherFilesCommitsBoth(HoodieTableType tableType) {
+    String tableName = "concurrent_" + UUID.randomUUID().toString().replace("-", "_");
+    Properties settings = settings(false, tableName);
+    try (TestJavaHudiTable table = create(tableName, tableType, settings)) {
+      List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(ROWS, true);
+      String baseFile = onlyBaseFile(table);
+      Supplier<Table> iceberg = () -> icebergTable(table.getBasePath());
+      long[] foreignSnapshot = new long[1];
+      IcebergTableFormatWithInterleavedCommits.BEFORE_NEXT_PUBLISH.put(
+          table.getMetaClient().getBasePath().toString(),
+          () -> foreignSnapshot[0] = commitForeignAppendOfACopy(iceberg.get(), baseFile));
+
+      table.upsertRecords(inserts.subList(0, 2), true);
+
+      Table afterHudi = iceberg.get();
+      assertTrue(foreignSnapshot[0] != 0);
+      assertEquals(foreignSnapshot[0], afterHudi.currentSnapshot().parentId().longValue());
+      assertEquals(2L * ROWS, rowCount(afterHudi), "both the Hudi rows and the appended copy");
+      Throwable refused =
+          assertThrows(Throwable.class, () -> table.upsertRecords(inserts.subList(0, 2), true));
+      assertTrue(
+          causeMessages(refused).contains("Iceberg snapshot " + foreignSnapshot[0]),
+          causeMessages(refused));
+    }
+  }
+
+  /**
+   * The writer dies after Hudi completed the instant and before the Iceberg commit. The instant is
+   * pending, since no snapshot records it, and its rollback leaves Iceberg as it was.
+   */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("tableTypes")
+  void aWriterThatDiesBeforeTheIcebergCommitLeavesTheInstantPending(HoodieTableType tableType) {
+    String tableName = "concurrent_" + UUID.randomUUID().toString().replace("-", "_");
+    try (TestJavaHudiTable table = create(tableName, tableType, settings(false, tableName))) {
+      List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(ROWS, true);
+      Table before = icebergTable(table.getBasePath());
+      IcebergTableFormatWithInterleavedCommits.BEFORE_NEXT_PUBLISH.put(
+          table.getMetaClient().getBasePath().toString(),
+          () -> {
+            throw new IllegalStateException("the writer dies");
+          });
+      String instant = table.startCommit();
+      assertThrows(
+          Throwable.class,
+          () -> table.upsertRecordsWithCommitAlreadyStarted(inserts.subList(0, 2), instant, true));
+
+      HoodieTimeline timeline = IcebergTableAssertions.reconstructedTimeline(table.getBasePath());
+      assertTrue(
+          timeline.filterInflightsAndRequested().containsInstant(instant),
+          "the instant must be pending: " + timeline.getInstants());
+      assertEquals(
+          before.currentSnapshot().snapshotId(),
+          icebergTable(table.getBasePath()).currentSnapshot().snapshotId());
+
+      // The helper writes under the lazy failed-writes policy, whose rollback waits for the
+      // heartbeat to expire, so the failed write is rolled back here directly.
+      table.rollback(instant);
+      table.upsertRecords(inserts.subList(0, 2), true);
+      IcebergTableAssertions.assertNothingPending(
+          IcebergTableAssertions.reconstructedTimeline(table.getBasePath()));
+      assertEquals(ROWS, rowCount(icebergTable(table.getBasePath())));
+    }
+  }
+
+  /**
+   * The catalog commit lands but its outcome is reported unknown. The Hudi write fails without a
+   * conflict, so it is not retried, and the next load of the timeline finds the instant completed
+   * from the snapshot; the deletion vectors the commit wrote are kept.
+   */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("tableTypes")
+  void aCatalogCommitWithAnUnknownOutcomeIsResolvedFromTheTable(HoodieTableType tableType) {
+    String tableName = "concurrent_" + UUID.randomUUID().toString().replace("-", "_");
+    Properties settings = settings(true, tableName);
+    try (TestJavaHudiTable table = create(tableName, tableType, settings)) {
+      Supplier<Table> iceberg = icebergTableSupplier(settings, tableName, table.getBasePath());
+      List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(ROWS, true);
+      IcebergTableFormatWithInterleavedCommits.BEFORE_NEXT_PUBLISH.put(
+          table.getMetaClient().getBasePath().toString(),
+          () ->
+              InterleavingInMemoryCatalog.AFTER_NEXT_COMMIT.put(
+                  tableName,
+                  () -> {
+                    throw new CommitStateUnknownException(
+                        new RuntimeException("the catalog did not answer"));
+                  }));
+      String instant = table.startCommit();
+      Throwable failure =
+          assertThrows(
+              Throwable.class,
+              () ->
+                  table.upsertRecordsWithCommitAlreadyStarted(inserts.subList(0, 2), instant, true));
+      assertTrue(hasCause(failure, CommitStateUnknownException.class), failure.toString());
+      assertTrue(
+          !hasCause(failure, HoodieWriteConflictException.class),
+          "an unknown outcome must not be retried as a conflict: " + failure);
+
+      HoodieTimeline timeline = table.getMetaClient().reloadActiveTimeline();
+      assertTrue(
+          timeline.filterCompletedInstants().containsInstant(instant),
+          "the snapshot records the instant, so it is completed: " + timeline.getInstants());
+      Table afterCommit = iceberg.get();
+      assertEquals(ROWS, rowCount(afterCommit));
+      try (CloseableIterable<FileScanTask> tasks = afterCommit.newScan().planFiles()) {
+        for (FileScanTask task : tasks) {
+          for (DeleteFile deleteFile : task.deletes()) {
+            assertTrue(
+                afterCommit.io().newInputFile(deleteFile.location()).exists(),
+                "a deletion vector of the landed commit was deleted: " + deleteFile.location());
+          }
+        }
+      } catch (java.io.IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+      table.upsertRecords(inserts.subList(2, 4), true);
+      assertEquals(ROWS, rowCount(iceberg.get()));
+    }
+  }
+
+  /**
+   * Two Hudi writers under optimistic concurrency control and another Iceberg writer. Writer B
+   * commits to a file group of its own while writer A rewrites another; then the foreign delete on
+   * writer A's file lands while A publishes. Hudi's conflict resolution lets both Hudi writes
+   * through, the publish skips writer B's snapshot as one Hudi already judged, and A fails on the
+   * foreign delete.
+   */
+  @Test
+  void twoHudiWritersAndAForeignDelete() {
+    String tableName = "concurrent_" + UUID.randomUUID().toString().replace("-", "_");
+    Properties settings = settings(false, tableName);
+    settings.setProperty("hoodie.parquet.small.file.limit", "0");
+    try (TestJavaHudiTable writerA =
+        create(tableName, HoodieTableType.COPY_ON_WRITE, settings)) {
+      List<HoodieRecord<HoodieAvroPayload>> inserts = writerA.insertRecords(ROWS, true);
+      String baseFileOfA = onlyBaseFile(writerA);
+      String basePath = writerA.getBasePath();
+      try (TestJavaHudiTable writerB =
+          TestJavaHudiTable.forStandardSchemaAtBasePath(
+              tableName, basePath, null, HoodieTableType.COPY_ON_WRITE, settings)) {
+        String instantOfA = writerA.startCommit();
+        List<HoodieRecord<HoodieAvroPayload>> updates = inserts.subList(0, 2);
+        writerB.insertRecords(ROWS, true);
+        long snapshotOfB = icebergTable(basePath).currentSnapshot().snapshotId();
+
+        long[] foreignSnapshot = new long[1];
+        IcebergTableFormatWithInterleavedCommits.BEFORE_NEXT_PUBLISH.put(
+            writerA.getMetaClient().getBasePath().toString(),
+            () ->
+                foreignSnapshot[0] =
+                    commitForeignDelete(icebergTable(basePath), baseFileOfA, null, 3));
+        Throwable failure =
+            assertThrows(
+                Throwable.class,
+                () -> writerA.upsertRecordsWithCommitAlreadyStarted(updates, instantOfA, true));
+
+        assertTrue(hasCause(failure, HoodieWriteConflictException.class), failure.toString());
+        Table after = icebergTable(basePath);
+        assertEquals(foreignSnapshot[0], after.currentSnapshot().snapshotId());
+        assertEquals(snapshotOfB, after.currentSnapshot().parentId().longValue());
+        assertEquals(2L * ROWS - 1, rowCount(after));
+      }
+    }
+  }
+
+  static Stream<Arguments> tableTypes() {
+    return Stream.of(HoodieTableType.values()).map(Arguments::of);
+  }
+
+  /**
+   * Appends a copy of a Hudi base file through the Iceberg API, as another writer appending rows
+   * that Hudi does not know of.
+   */
+  @SneakyThrows
+  private static long commitForeignAppendOfACopy(Table icebergTable, String baseFile) {
+    org.apache.hadoop.fs.Path source = new org.apache.hadoop.fs.Path(baseFile);
+    org.apache.hadoop.fs.Path copy =
+        new org.apache.hadoop.fs.Path(
+            icebergTable.location() + "/iceberg-data/foreign-" + UUID.randomUUID() + ".parquet");
+    org.apache.hadoop.fs.FileSystem fs = source.getFileSystem(new Configuration());
+    org.apache.hadoop.fs.FileUtil.copy(fs, source, fs, copy, false, new Configuration());
+    FileScanTask task = null;
+    try (CloseableIterable<FileScanTask> tasks = icebergTable.newScan().planFiles()) {
+      for (FileScanTask candidate : tasks) {
+        task = candidate;
+      }
+    }
+    icebergTable
+        .newFastAppend()
+        .appendFile(
+            org.apache.iceberg.DataFiles.builder(icebergTable.spec())
+                .withPath(copy.toString())
+                .withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(fs.getFileStatus(copy).getLen())
+                .withRecordCount(task.file().recordCount())
+                .build())
+        .commit();
+    icebergTable.refresh();
+    return icebergTable.currentSnapshot().snapshotId();
+  }
+
+  private static String causeMessages(Throwable thrown) {
+    StringBuilder messages = new StringBuilder();
+    for (Throwable t = thrown; t != null; t = t.getCause() == t ? null : t.getCause()) {
+      messages.append(t.getMessage()).append(" | ");
+    }
+    return messages.toString();
+  }
+
   private static Properties settings(boolean throughCatalog, String tableName) {
     Properties settings = new Properties();
+    // A merge-on-read table is published as base files with deletion vectors, so its log files may
+    // hold positional deletes only; copy-on-write ignores the setting.
+    settings.setProperty(HudiPositionalDeleteExtractor.UPDATES_AS_DELETES_AND_INSERTS, "true");
     settings.setProperty(
         HoodieTableConfig.TABLE_FORMAT.key(), IcebergTableFormatWithInterleavedCommits.NAME);
     settings.setProperty(IcebergFormatConfig.FORMAT_VERSION, "3");

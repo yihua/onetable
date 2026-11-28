@@ -31,6 +31,7 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 
 import org.apache.xtable.IcebergFormatConfig;
@@ -72,6 +73,12 @@ public class IcebergTimelineArchiver {
             .getInstantsAsStream()
             .map(IcebergActiveTimeline::instantKey)
             .collect(Collectors.toSet());
+    // A tagged snapshot, such as a savepoint's, is kept, and so is everything newer.
+    Set<Long> tagged =
+        table.refs().values().stream()
+            .filter(SnapshotRef::isTag)
+            .map(SnapshotRef::snapshotId)
+            .collect(Collectors.toSet());
     List<Long> expireSnapshots = new ArrayList<>();
     // A snapshot another Iceberg writer committed records no instant. It is expired only together
     // with a newer snapshot whose instant Hudi archived, so it never ends the retained ancestry.
@@ -84,6 +91,9 @@ public class IcebergTimelineArchiver {
       ancestors = ancestors.subList(0, Math.max(0, refused - 1));
     }
     for (Snapshot snapshot : ancestors) {
+      if (tagged.contains(snapshot.snapshotId())) {
+        break;
+      }
       if (!IcebergSnapshotInstants.recordsInstant(snapshot)) {
         foreignSnapshots.add(snapshot.snapshotId());
         continue;

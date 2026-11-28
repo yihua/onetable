@@ -55,6 +55,7 @@ import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 
 /**
  * Hudi completes an instant before the Iceberg hook runs, so the two can diverge when a writer dies
@@ -243,8 +244,10 @@ class ITIcebergTimelineRecovery {
         table.insertRecordsWithCommitAlreadyStarted(table.generateRecords(10), commit, true);
         commits.add(commit);
       }
-      // An operator runs Iceberg's expire-snapshots on the table, keeping only the current one.
+      // An operator turns garbage collection back on, which the format keeps off, and runs
+      // Iceberg's expire-snapshots on the table, keeping only the current one.
       Table icebergTable = icebergTable(table.getBasePath());
+      icebergTable.updateProperties().set(TableProperties.GC_ENABLED, "true").commit();
       icebergTable
           .expireSnapshots()
           .expireOlderThan(System.currentTimeMillis())
@@ -275,7 +278,9 @@ class ITIcebergTimelineRecovery {
       // The clean's snapshot is the one the expiry keeps, so the latest commit loses its own.
       table.clean();
       List<String> filesBeforeRollback = table.getAllLatestBaseFilePaths();
-      icebergTable(table.getBasePath())
+      Table icebergTable = icebergTable(table.getBasePath());
+      icebergTable.updateProperties().set(TableProperties.GC_ENABLED, "true").commit();
+      icebergTable
           .expireSnapshots()
           .expireOlderThan(System.currentTimeMillis())
           .retainLast(1)
