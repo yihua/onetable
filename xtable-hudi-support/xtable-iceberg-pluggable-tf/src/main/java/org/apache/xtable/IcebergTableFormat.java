@@ -109,6 +109,7 @@ import org.apache.xtable.model.sync.SyncResult;
 import org.apache.xtable.model.sync.SyncStatusCode;
 import org.apache.xtable.spi.sync.TableFormatSync;
 import org.apache.xtable.timeline.IcebergActiveTimeline;
+import org.apache.xtable.timeline.IcebergForeignSnapshots;
 import org.apache.xtable.timeline.IcebergSnapshotInstants;
 import org.apache.xtable.timeline.IcebergTimelineArchiver;
 import org.apache.xtable.timeline.IcebergTimelineFactory;
@@ -203,7 +204,8 @@ public class IcebergTableFormat implements HoodieTableFormat {
         positionalDeletes::holdsNoLiveRows,
         rewrite,
         true,
-        baseSnapshotId(commitMetadata, metaClient));
+        baseSnapshotId(commitMetadata, metaClient),
+        commitMetadata.getMetadata(IcebergForeignAdoption.ADOPTED_SNAPSHOTS));
   }
 
   /**
@@ -470,6 +472,7 @@ public class IcebergTableFormat implements HoodieTableFormat {
           positionalDeletes::holdsNoLiveRows,
           false,
           false,
+          null,
           null);
     } else {
       completeInstant(metaClient, changes);
@@ -606,11 +609,36 @@ public class IcebergTableFormat implements HoodieTableFormat {
       HoodieTableMetaClient metaClient,
       TypedProperties writeProps) {
     Table table = icebergTableExists(metaClient) ? icebergTable(metaClient) : null;
-    if (IcebergForeignWrites.mode(metaClient.getTableConfig().getProps(), writeProps)
-        == IcebergForeignWrites.Mode.ADOPT) {
-      IcebergForeignWrites.requireConcurrentWriteSettings(metaClient, writeProps, table);
+    ExternalChanges baseState = IcebergForeignWrites.baseState(table);
+    if (!IcebergForeignWrites.adopts(metaClient.getTableConfig().getProps())) {
+      return Option.of(baseState);
     }
-    return Option.of(IcebergForeignWrites.baseState(table));
+    IcebergForeignWrites.requireConcurrentWriteSettings(metaClient, writeProps, table);
+    if (table == null) {
+      return Option.of(baseState);
+    }
+    IcebergForeignSnapshots.State state = IcebergForeignSnapshots.state(table);
+    Optional<String> refusal = state.refusal();
+    if (refusal.isPresent()) {
+      throw new IllegalStateException(refusal.get());
+    }
+    List<Snapshot> pending = state.pendingAdoption();
+    if (pending.isEmpty()) {
+      return Option.of(baseState);
+    }
+    Map<Long, String> instantTimes =
+        ((IcebergActiveTimeline) metaClient.reloadActiveTimeline()).foreignSnapshotInstantTimes();
+    Set<Long> pendingIds = pending.stream().map(Snapshot::snapshotId).collect(Collectors.toSet());
+    if (!instantTimes.keySet().containsAll(pendingIds)) {
+      throw new IllegalStateException(
+          String.format(
+              "Iceberg table %s changed while Hudi planned the adoption of snapshots %s of another"
+                  + " writer; retry the write",
+              table.name(), pendingIds));
+    }
+    return Option.of(
+        IcebergForeignAdoption.plan(
+            table, metaClient, writeProps, pending, instantTimes, baseState.getBaseState()));
   }
 
   @Override
@@ -624,7 +652,7 @@ public class IcebergTableFormat implements HoodieTableFormat {
   }
 
   private void completeInstant(HoodieTableMetaClient metaClient, IncrementalTableChanges changes) {
-    completeInstant(metaClient, changes, null, false, false, null, false, false, null);
+    completeInstant(metaClient, changes, null, false, false, null, false, false, null, null);
   }
 
   /**
@@ -643,6 +671,8 @@ public class IcebergTableFormat implements HoodieTableFormat {
    *     Iceberg writers, see {@link IcebergConversionTarget#stageConcurrencyValidation}
    * @param baseSnapshotId the snapshot the commit's changes were computed from, or null when the
    *     table had none
+   * @param adoptedSnapshots the foreign snapshots the instant adopts, see {@link
+   *     IcebergForeignSnapshots#ADOPTED_SNAPSHOTS}, or null
    */
   private void completeInstant(
       HoodieTableMetaClient metaClient,
@@ -653,7 +683,8 @@ public class IcebergTableFormat implements HoodieTableFormat {
       Predicate<String> withoutLiveRows,
       boolean rewrite,
       boolean validateConcurrentCommits,
-      Long baseSnapshotId) {
+      Long baseSnapshotId,
+      String adoptedSnapshots) {
     IcebergConversionTarget target = getIcebergConversionTarget(metaClient);
     target.stageTableProperties(tableProperties(metaClient, target));
     if (validateConcurrentCommits) {
@@ -664,6 +695,16 @@ public class IcebergTableFormat implements HoodieTableFormat {
     }
     if (rewrite) {
       target.stageRewrite();
+    }
+    if (adoptedSnapshots != null) {
+      IcebergForeignAdoption.LiveForeignFiles foreignFiles =
+          IcebergForeignAdoption.liveForeignFiles(
+              icebergTable(metaClient),
+              IcebergForeignSnapshots.parseAdoptedSnapshots(adoptedSnapshots).keySet());
+      target.stageAdoption(
+          foreignFiles.dataFiles,
+          foreignFiles.deleteFiles,
+          Collections.singletonMap(IcebergForeignSnapshots.ADOPTED_SNAPSHOTS, adoptedSnapshots));
     }
     if (deletedPositionsByBaseFile != null) {
       List<TableChange> tableChanges = new ArrayList<>();

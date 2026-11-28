@@ -36,6 +36,8 @@ import lombok.extern.log4j.Log4j2;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.ExpireSnapshots;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.MetadataColumns;
@@ -115,6 +117,13 @@ public class IcebergConversionTarget implements ConversionTarget {
 
   /** Table properties set by the next sync, over the ones it sets by default. */
   private Map<String, String> stagedTableProperties = Collections.emptyMap();
+
+  /** Data and delete files of another writer that the next diff adopts, or null. */
+  private Collection<DataFile> stagedForeignDataFiles;
+
+  private Collection<DeleteFile> stagedForeignDeleteFiles;
+
+  private Map<String, String> stagedSummary;
 
   public IcebergConversionTarget() {}
 
@@ -430,6 +439,23 @@ public class IcebergConversionTarget implements ConversionTarget {
     this.stagedTableProperties = properties;
   }
 
+  /**
+   * Marks the next {@link #syncFilesForDiff} as the diff of a source commit that adopts the changes
+   * of another writer of the Iceberg table, see {@link IcebergDataFileUpdatesSync#applyAdoption}.
+   *
+   * @param foreignDataFiles data files of the other writer that the commit removes
+   * @param foreignDeleteFiles delete files of the other writer that the commit removes
+   * @param summary properties to set in the snapshot summary
+   */
+  public void stageAdoption(
+      Collection<DataFile> foreignDataFiles,
+      Collection<DeleteFile> foreignDeleteFiles,
+      Map<String, String> summary) {
+    this.stagedForeignDataFiles = foreignDataFiles;
+    this.stagedForeignDeleteFiles = foreignDeleteFiles;
+    this.stagedSummary = summary;
+  }
+
   @Override
   public void syncFilesForDiff(InternalFilesDiff internalFilesDiff) {
     if (stagedConcurrencyValidation && stagedBaseSnapshotId != null) {
@@ -438,11 +464,30 @@ public class IcebergConversionTarget implements ConversionTarget {
       if (stagedDeletedPositions != null) {
         touched.addAll(stagedDeletedPositions.keySet());
       }
+      if (stagedForeignDataFiles != null) {
+        stagedForeignDataFiles.forEach(file -> touched.add(file.location()));
+      }
       ConcurrentForeignCommits.validate(
           ((HasTableOperations) transaction.table()).operations().current(),
           table.io(),
           stagedBaseSnapshotId,
           touched);
+    }
+    if (stagedForeignDataFiles != null) {
+      uncommittedDeletionVectorFiles =
+          dataFileUpdatesExtractor.applyAdoption(
+              table,
+              transaction,
+              internalFilesDiff,
+              stagedDeletedPositions,
+              stagedPartitionsOfDataFiles,
+              stagedForeignDataFiles,
+              stagedForeignDeleteFiles,
+              stagedSummary,
+              transaction.table().schema(),
+              transaction.table().spec(),
+              tableSyncMetadata);
+      return;
     }
     if (stagedRewrite) {
       Set<String> deletionVectorFiles =
@@ -635,6 +680,9 @@ public class IcebergConversionTarget implements ConversionTarget {
     stagedConcurrencyValidation = false;
     stagedBaseSnapshotId = null;
     stagedTableProperties = Collections.emptyMap();
+    stagedForeignDataFiles = null;
+    stagedForeignDeleteFiles = null;
+    stagedSummary = null;
   }
 
   private void rollbackCorruptCommits() {

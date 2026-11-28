@@ -28,27 +28,45 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
+import lombok.SneakyThrows;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.HoodieAvroPayload;
+import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieArchivalConfig;
+import org.apache.hudi.core.io.storage.HoodieIOFactory;
+import org.apache.hudi.storage.StoragePath;
 
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.deletes.BaseDVFileWriter;
+import org.apache.iceberg.deletes.DVFileWriter;
+import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.io.OutputFileFactory;
 
+import org.apache.xtable.timeline.IcebergForeignSnapshots;
 import org.apache.xtable.timeline.IcebergSnapshotInstants;
 
 /**
@@ -237,6 +255,105 @@ class ITIcebergForeignSnapshot {
               .contains(commitInstant));
       assertEquals(10, icebergRowCount(table.getBasePath()));
     }
+  }
+
+  /**
+   * A deletion vector that another Iceberg writer adds to a Hudi base file, as a merge-on-read
+   * DELETE through Iceberg does, is adopted by the next Hudi write: before its own commit, the Java
+   * write client rewrites the base file without the deleted rows, as a commit that Iceberg records
+   * as a rewrite. Until then the foreign snapshot shows as a completed commit, and Hudi still reads
+   * the deleted rows.
+   */
+  @Test
+  void aForeignDeletionVectorIsAdoptedByTheNextWrite() {
+    Properties properties = new Properties();
+    properties.setProperty(IcebergFormatConfig.FORMAT_VERSION, "3");
+    properties.setProperty(IcebergForeignWrites.MODE, "adopt");
+    try (TestJavaHudiTable table =
+        ITIcebergConcurrentWriters.create(
+            tempDir,
+            "foreign_dv_" + UUID.randomUUID().toString().replace("-", "_"),
+            HoodieTableType.COPY_ON_WRITE,
+            properties)) {
+      List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(10, true);
+      String baseFile = table.getAllLatestBaseFilePaths().get(0);
+      List<String> keysOfFile = recordKeys(table.getMetaClient(), baseFile);
+      long foreignSnapshotId = commitForeignDeletionVector(table.getBasePath(), baseFile, 0, 1);
+      assertEquals(8, icebergRowCount(table.getBasePath()));
+      assertEquals(
+          10, hudiRecordKeys(table).size(), "Hudi reads the rows until it adopts the delete");
+      assertNothingPending(reconstructedTimeline(table.getBasePath()));
+      assertEquals(2, completedCommitTimes(reconstructedTimeline(table.getBasePath())).size());
+
+      table.upsertRecords(inserts.subList(5, 7), true);
+      Set<String> hudiKeys = hudiRecordKeys(table);
+      assertEquals(8, hudiKeys.size());
+      assertTrue(!hudiKeys.contains(keysOfFile.get(0)) && !hudiKeys.contains(keysOfFile.get(1)));
+      assertEquals(8, icebergRowCount(table.getBasePath()));
+      Table icebergTable = icebergTable(table.getBasePath());
+      Snapshot adoption = icebergTable.snapshot(icebergTable.currentSnapshot().parentId());
+      assertEquals("replace", adoption.operation());
+      assertTrue(
+          IcebergForeignSnapshots.parseAdoptedSnapshots(
+                  adoption.summary().get(IcebergForeignSnapshots.ADOPTED_SNAPSHOTS))
+              .containsKey(foreignSnapshotId));
+      assertNothingPending(reconstructedTimeline(table.getBasePath()));
+      assertEquals(4, completedCommitTimes(reconstructedTimeline(table.getBasePath())).size());
+    }
+  }
+
+  /** Deletes rows of a Hudi base file through the Iceberg API with a deletion vector. */
+  @SneakyThrows
+  private static long commitForeignDeletionVector(
+      String basePath, String baseFile, long... positions) {
+    Table icebergTable = icebergTable(basePath);
+    FileScanTask task = null;
+    try (CloseableIterable<FileScanTask> tasks = icebergTable.newScan().planFiles()) {
+      for (FileScanTask candidate : tasks) {
+        if (new StoragePath(candidate.file().location())
+            .getName()
+            .equals(new StoragePath(baseFile).getName())) {
+          task = candidate;
+        }
+      }
+    }
+    OutputFile out =
+        OutputFileFactory.builderFor(icebergTable, 1, 1)
+            .format(FileFormat.PUFFIN)
+            .build()
+            .newOutputFile()
+            .encryptingOutputFile();
+    DVFileWriter writer = new BaseDVFileWriter(() -> out, path -> null);
+    for (long position : positions) {
+      writer.delete(task.file().location(), position, task.spec(), task.file().partition());
+    }
+    writer.close();
+    RowDelta rowDelta = icebergTable.newRowDelta();
+    writer.result().deleteFiles().forEach(rowDelta::addDeletes);
+    rowDelta.commit();
+    icebergTable.refresh();
+    return icebergTable.currentSnapshot().snapshotId();
+  }
+
+  @SneakyThrows
+  private static List<String> recordKeys(HoodieTableMetaClient metaClient, String baseFile) {
+    List<String> keys = new ArrayList<>();
+    try (ClosableIterator<HoodieKey> iterator =
+        HoodieIOFactory.getIOFactory(metaClient.getStorage())
+            .getFileFormatUtils(new StoragePath(baseFile))
+            .getHoodieKeyIterator(metaClient.getStorage(), new StoragePath(baseFile))) {
+      iterator.forEachRemaining(key -> keys.add(key.getRecordKey()));
+    }
+    return keys;
+  }
+
+  private static Set<String> hudiRecordKeys(TestJavaHudiTable table) {
+    table.getMetaClient().reloadActiveTimeline();
+    Set<String> keys = new HashSet<>();
+    for (String baseFile : table.getAllLatestBaseFilePaths()) {
+      keys.addAll(recordKeys(table.getMetaClient(), baseFile));
+    }
+    return keys;
   }
 
   /** The refusal, wherever Hudi wrapped it. */

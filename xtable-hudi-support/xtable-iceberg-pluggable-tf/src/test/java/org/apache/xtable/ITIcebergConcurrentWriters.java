@@ -504,7 +504,7 @@ class ITIcebergConcurrentWriters {
    * that Hudi does not know of.
    */
   @SneakyThrows
-  private static long commitForeignAppendOfACopy(Table icebergTable, String baseFile) {
+  static long commitForeignAppendOfACopy(Table icebergTable, String baseFile) {
     org.apache.hadoop.fs.Path source = new org.apache.hadoop.fs.Path(baseFile);
     org.apache.hadoop.fs.Path copy =
         new org.apache.hadoop.fs.Path(
@@ -531,7 +531,7 @@ class ITIcebergConcurrentWriters {
     return icebergTable.currentSnapshot().snapshotId();
   }
 
-  private static String causeMessages(Throwable thrown) {
+  static String causeMessages(Throwable thrown) {
     StringBuilder messages = new StringBuilder();
     for (Throwable t = thrown; t != null; t = t.getCause() == t ? null : t.getCause()) {
       messages.append(t.getMessage()).append(" | ");
@@ -539,7 +539,7 @@ class ITIcebergConcurrentWriters {
     return messages.toString();
   }
 
-  private static Properties settings(boolean throughCatalog, String tableName) {
+  static Properties settings(boolean throughCatalog, String tableName) {
     Properties settings = new Properties();
     // A merge-on-read table is published as base files with deletion vectors, so its log files may
     // hold positional deletes only; copy-on-write ignores the setting.
@@ -569,7 +569,7 @@ class ITIcebergConcurrentWriters {
     return settings;
   }
 
-  private static Supplier<Table> icebergTableSupplier(
+  static Supplier<Table> icebergTableSupplier(
       Properties settings, String tableName, String basePath) {
     String catalogName = settings.getProperty(IcebergFormatConfig.CATALOG_NAME);
     if (catalogName == null) {
@@ -585,17 +585,22 @@ class ITIcebergConcurrentWriters {
    * Hudi does not copy the format's writer settings into {@code hoodie.properties} when it creates
    * a table, so they are written before the first commit and the table is opened again.
    */
-  private static TestJavaHudiTable create(
+  static TestJavaHudiTable create(
       String tableName, HoodieTableType tableType, Properties settings) {
+    return create(tempDir, tableName, tableType, settings);
+  }
+
+  static TestJavaHudiTable create(
+      Path directory, String tableName, HoodieTableType tableType, Properties settings) {
     try (TestJavaHudiTable created =
-        TestJavaHudiTable.forStandardSchema(tableName, tempDir, null, tableType, settings)) {
+        TestJavaHudiTable.forStandardSchema(tableName, directory, null, tableType, settings)) {
       HoodieTableMetaClient metaClient = created.getMetaClient();
       HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), settings);
     }
-    return TestJavaHudiTable.forStandardSchema(tableName, tempDir, null, tableType, settings);
+    return TestJavaHudiTable.forStandardSchema(tableName, directory, null, tableType, settings);
   }
 
-  private static String onlyBaseFile(TestJavaHudiTable table) {
+  static String onlyBaseFile(TestJavaHudiTable table) {
     List<String> baseFiles = table.getAllLatestBaseFilePaths();
     assertEquals(1, baseFiles.size(), "the rows must be in one file group: " + baseFiles);
     return baseFiles.get(0);

@@ -52,8 +52,9 @@ import org.apache.iceberg.TableProperties;
  * lock and Iceberg's own retries only ever meet commits of other writers.
  */
 @Log4j2
-final class IcebergForeignWrites {
-  static final String MODE = "xtable.iceberg.foreign-writes";
+public final class IcebergForeignWrites {
+  /** A table config, so that the reconstructed timeline and every writer of the table agree. */
+  static final String MODE = IcebergFormatConfig.PREFIX + "foreign-writes";
 
   enum Mode {
     REFUSE,
@@ -62,8 +63,13 @@ final class IcebergForeignWrites {
 
   private IcebergForeignWrites() {}
 
-  static Mode mode(Properties tableConfig, TypedProperties writeProps) {
-    String value = writeProps.getString(MODE, tableConfig.getProperty(MODE, Mode.REFUSE.name()));
+  /** Whether the table adopts the changes other writers make, see the class description. */
+  public static boolean adopts(Properties tableConfig) {
+    return mode(tableConfig) == Mode.ADOPT;
+  }
+
+  static Mode mode(Properties tableConfig) {
+    String value = tableConfig.getProperty(MODE, Mode.REFUSE.name());
     try {
       return Mode.valueOf(value.trim().toUpperCase(Locale.ROOT));
     } catch (IllegalArgumentException e) {

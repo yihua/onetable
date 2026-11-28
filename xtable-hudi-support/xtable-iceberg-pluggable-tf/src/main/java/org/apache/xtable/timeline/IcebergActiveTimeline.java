@@ -18,11 +18,17 @@
  
 package org.apache.xtable.timeline;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -34,6 +40,8 @@ import org.apache.hadoop.conf.Configuration;
 
 import org.apache.hudi.avro.model.HoodieRestorePlan;
 import org.apache.hudi.avro.model.HoodieRollbackPlan;
+import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
@@ -49,6 +57,7 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 
+import org.apache.xtable.IcebergForeignWrites;
 import org.apache.xtable.IcebergFormatConfig;
 import org.apache.xtable.iceberg.IcebergTableManager;
 
@@ -57,13 +66,18 @@ import org.apache.xtable.iceberg.IcebergTableManager;
  * only when a snapshot in the current snapshot's ancestry records it, so a rolled-back snapshot
  * that is still retained in table metadata cannot resurface its instant as completed.
  *
- * <p>Snapshots committed by another Iceberg writer record no instant and are left out. One that
- * changes data or delete files refuses every Hudi write, see {@link IcebergForeignSnapshots}: no
- * instant file is written while it is in the ancestry, so a write fails before it touches data.
- * Reads go on, and do not see its change.
+ * <p>Snapshots committed by another Iceberg writer record no instant, see {@link
+ * IcebergForeignSnapshots}. One that changes no data is left out. One that changes data or delete
+ * files shows as a completed commit that writes no file, at an instant time derived from the
+ * snapshot, or recorded by the Hudi commit that adopted the change. While one is not adopted, no
+ * instant file other than the adoption's is written, so a write fails before it touches data. Reads
+ * go on, and do not see the change until it is adopted.
  */
 @Log4j2
 public class IcebergActiveTimeline extends ActiveTimelineV2 {
+  /** Extra metadata of the commit that stands for a foreign snapshot: the snapshot's id. */
+  public static final String FOREIGN_SNAPSHOT_ID = "xtable.foreign-snapshot-id";
+
   /** The actions that write data files and so publish a snapshot of their own. */
   private static final Set<String> COMMIT_ACTIONS =
       new HashSet<>(
@@ -79,6 +93,12 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
    * constructors run before any field initializer would.
    */
   private Set<String> expiredHistoryKeys;
+
+  /**
+   * The id of the foreign snapshot each completed commit without files stands for, by instant key.
+   * Assigned while the instants are loaded, like {@link #expiredHistoryKeys}.
+   */
+  private Map<String, Long> foreignSnapshotIds;
 
   public IcebergActiveTimeline(
       HoodieTableMetaClient metaClient,
@@ -224,6 +244,56 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
     return super.createCompleteFileInMetaPath(shouldLock, instant, metadata);
   }
 
+  /** The instant time of each foreign snapshot that changes data, by snapshot id. */
+  public Map<Long, String> foreignSnapshotInstantTimes() {
+    Map<Long, String> times = new LinkedHashMap<>();
+    if (foreignSnapshotIds != null) {
+      foreignSnapshotIds.forEach((key, id) -> times.put(id, key.substring(0, key.indexOf('.'))));
+    }
+    return times;
+  }
+
+  /** A commit that stands for a foreign snapshot has no file; it reads as one that wrote none. */
+  @Override
+  public Option<byte[]> getInstantDetails(HoodieInstant instant) {
+    Long snapshotId = foreignSnapshotId(instant);
+    return snapshotId == null
+        ? super.getInstantDetails(instant)
+        : Option.of(foreignSnapshotCommitMetadata(snapshotId));
+  }
+
+  @Override
+  public InputStream getContentStream(HoodieInstant instant) {
+    Long snapshotId = foreignSnapshotId(instant);
+    return snapshotId == null
+        ? super.getContentStream(instant)
+        : new ByteArrayInputStream(foreignSnapshotCommitMetadata(snapshotId));
+  }
+
+  @Override
+  public boolean isEmpty(HoodieInstant instant) {
+    return foreignSnapshotId(instant) == null && super.isEmpty(instant);
+  }
+
+  private Long foreignSnapshotId(HoodieInstant instant) {
+    return foreignSnapshotIds == null || !instant.isCompleted()
+        ? null
+        : foreignSnapshotIds.get(instantKey(instant));
+  }
+
+  private byte[] foreignSnapshotCommitMetadata(long snapshotId) {
+    HoodieCommitMetadata commitMetadata = new HoodieCommitMetadata();
+    commitMetadata.setOperationType(WriteOperationType.UNKNOWN);
+    commitMetadata.addMetadata(FOREIGN_SNAPSHOT_ID, String.valueOf(snapshotId));
+    try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+      metaClient.getCommitMetadataSerDe().getInstantWriter(commitMetadata).get().writeToStream(out);
+      return out.toByteArray();
+    } catch (IOException e) {
+      throw new HoodieIOException(
+          "Unable to serialize the commit of foreign snapshot " + snapshotId, e);
+    }
+  }
+
   private static void refuseWritesAfterForeignDataChange(HoodieTableMetaClient metaClient) {
     Optional<String> refusal = currentForeignDataChange(metaClient);
     if (refusal.isPresent()) {
@@ -241,7 +311,9 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
     if (!formatConfig.tableExists(icebergTableManager, metaClient)) {
       return Optional.empty();
     }
-    return IcebergForeignSnapshots.refusal(formatConfig.getTable(icebergTableManager, metaClient));
+    return IcebergForeignSnapshots.writeRefusal(
+        formatConfig.getTable(icebergTableManager, metaClient),
+        IcebergForeignWrites.adopts(metaClient.getTableConfig().getProps()));
   }
 
   /** A restore left pending by a native writer is refused before it schedules any rollback. */
@@ -300,7 +372,9 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
     List<Snapshot> allAncestors = IcebergSnapshotInstants.ancestorsOldestFirst(icebergTable);
     // Reads go on past a foreign snapshot that changes data, without its change; writes are
     // refused as they write their first instant file.
-    IcebergForeignSnapshots.refusal(icebergTable, allAncestors).ifPresent(log::warn);
+    IcebergForeignSnapshots.State foreignState =
+        IcebergForeignSnapshots.state(icebergTable, allAncestors);
+    foreignState.refusal().ifPresent(log::warn);
     // Snapshots another Iceberg writer committed record no instant, so they are left out.
     List<Snapshot> ancestors =
         allAncestors.stream()
@@ -341,9 +415,28 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
                   // next writer rolls it back.
                   return asPending(instant, pendingAction(metaClient, instant));
                 })
-            .sorted(InstantComparatorV2.REQUESTED_TIME_BASED_COMPARATOR)
             .collect(Collectors.toList());
+    Map<String, Long> foreignSnapshots = new HashMap<>();
+    Set<String> takenInstantTimes =
+        instants.stream().map(HoodieInstant::requestedTime).collect(Collectors.toSet());
+    String action = metaClient.getCommitActionType();
+    foreignState
+        .instantTimes(takenInstantTimes)
+        .forEach(
+            (snapshotId, instantTime) -> {
+              HoodieInstant instant =
+                  new HoodieInstant(
+                      HoodieInstant.State.COMPLETED,
+                      action,
+                      instantTime,
+                      instantTime,
+                      InstantComparatorV2.REQUESTED_TIME_BASED_COMPARATOR);
+              instants.add(instant);
+              foreignSnapshots.put(instantKey(instant), snapshotId);
+            });
+    instants.sort(InstantComparatorV2.REQUESTED_TIME_BASED_COMPARATOR);
     this.expiredHistoryKeys = expiredHistory;
+    this.foreignSnapshotIds = foreignSnapshots;
     return instants;
   }
 

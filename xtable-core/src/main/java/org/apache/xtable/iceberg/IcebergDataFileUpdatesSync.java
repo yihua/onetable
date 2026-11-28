@@ -607,6 +607,164 @@ public class IcebergDataFileUpdatesSync {
     }
   }
 
+  /** The delete files a commit adds and removes, applied to a row delta or collected. */
+  private interface DeleteChanges {
+    void addDeletes(DeleteFile file);
+
+    void removeDeletes(DeleteFile file);
+
+    void validateDataFilesExist(List<String> dataFiles);
+  }
+
+  private static final class CollectedDeleteChanges implements DeleteChanges {
+    private final List<DeleteFile> added = new ArrayList<>();
+    private final List<DeleteFile> removed = new ArrayList<>();
+    private final List<String> validatedDataFiles = new ArrayList<>();
+
+    @Override
+    public void addDeletes(DeleteFile file) {
+      added.add(file);
+    }
+
+    @Override
+    public void removeDeletes(DeleteFile file) {
+      removed.add(file);
+    }
+
+    @Override
+    public void validateDataFilesExist(List<String> dataFiles) {
+      validatedDataFiles.addAll(dataFiles);
+    }
+  }
+
+  /**
+   * Commits a files diff that adopts the changes of another Iceberg writer, together with removing
+   * the data files and delete files of that writer whose rows and deletes the source commit holds.
+   * It is committed as a rewrite, so readers see no new data, when Iceberg accepts it as one: a
+   * rewrite that adds data files or delete files has to remove some of the same kind. Otherwise, as
+   * when the source commit deletes rows Iceberg had, such as the older of two rows with the same
+   * key, it is committed as a row delta.
+   *
+   * @param deletedPositionsByDataFile row positions deleted from data files, merged into their
+   *     current deletion vectors, or null for a table without deletion vectors
+   * @param foreignDataFiles data files of the other writer to remove
+   * @param foreignDeleteFiles delete files of the other writer to remove
+   * @param summary properties to set in the snapshot summary
+   * @return the deletion vector files written for the commit, see {@link #applyRowDelta}
+   */
+  public Set<String> applyAdoption(
+      Table table,
+      Transaction transaction,
+      InternalFilesDiff internalFilesDiff,
+      Map<String, ? extends Collection<Long>> deletedPositionsByDataFile,
+      Collection<List<PartitionValue>> partitionsOfDataFiles,
+      Collection<DataFile> foreignDataFiles,
+      Collection<DeleteFile> foreignDeleteFiles,
+      Map<String, String> summary,
+      Schema schema,
+      PartitionSpec partitionSpec,
+      TableSyncMetadata metadata) {
+    Map<String, DataFile> filesAdded = new HashMap<>();
+    for (InternalDataFile file : internalFilesDiff.dataFilesAdded()) {
+      DataFile dataFile = getDataFile(partitionSpec, schema, file);
+      filesAdded.put(dataFile.location(), dataFile);
+    }
+    Map<String, DataFile> filesRemoved = new HashMap<>();
+    for (InternalDataFile file : internalFilesDiff.dataFilesRemoved()) {
+      DataFile dataFile = getDataFile(partitionSpec, schema, file);
+      filesRemoved.put(dataFile.location(), dataFile);
+    }
+    foreignDataFiles.forEach(file -> filesRemoved.put(file.location(), file));
+    CollectedDeleteChanges deletes = new CollectedDeleteChanges();
+    Set<String> deletionVectorFiles = Collections.emptySet();
+    if (deletedPositionsByDataFile != null && !deletedPositionsByDataFile.isEmpty()) {
+      requireDeletionVectors(table);
+      Map<String, FileScanTask> liveFiles =
+          liveFiles(
+              table,
+              deletedPositionsByDataFile.keySet(),
+              filesAdded.keySet(),
+              partitionValueConverter.partitionFilter(
+                  partitionSpec, schema, partitionsOfDataFiles));
+      Map<String, Collection<Long>> positionsToWrite = new LinkedHashMap<>();
+      Map<String, PositionDeleteIndex> previousPositions = new HashMap<>();
+      for (Map.Entry<String, ? extends Collection<Long>> entry :
+          deletedPositionsByDataFile.entrySet()) {
+        String path = entry.getKey();
+        if (filesRemoved.containsKey(path) || entry.getValue().isEmpty()) {
+          continue;
+        }
+        FileScanTask liveFile = liveFiles.get(path);
+        if (liveFile == null && !filesAdded.containsKey(path)) {
+          throw new UpdateException(
+              "Deleted positions reference a data file that is not live in the Iceberg table: "
+                  + path);
+        }
+        if (liveFile != null) {
+          currentDeletionVector(liveFile)
+              .ifPresent(dv -> previousPositions.put(path, readPositions(table, dv)));
+          deletes.validateDataFilesExist(Collections.singletonList(path));
+        }
+        positionsToWrite.put(path, entry.getValue());
+      }
+      if (!positionsToWrite.isEmpty()) {
+        DeleteWriteResult written =
+            writeDeletionVectors(
+                table, positionsToWrite, liveFiles, filesAdded, previousPositions, partitionSpec);
+        written.deleteFiles().forEach(deletes::addDeletes);
+        written.rewrittenDeleteFiles().forEach(deletes::removeDeletes);
+        deletionVectorFiles =
+            written.deleteFiles().stream()
+                .map(DeleteFile::location)
+                .collect(Collectors.toCollection(HashSet::new));
+      }
+    }
+    Map<String, DeleteFile> deletesRemoved = new HashMap<>();
+    foreignDeleteFiles.forEach(file -> deletesRemoved.put(file.location(), file));
+    deletes.removed.forEach(file -> deletesRemoved.put(file.location(), file));
+    boolean rewrite =
+        (!filesRemoved.isEmpty() || !deletesRemoved.isEmpty())
+            && (filesAdded.isEmpty() || !filesRemoved.isEmpty())
+            && (deletes.added.isEmpty() || !deletesRemoved.isEmpty());
+    Snapshot currentSnapshot = transaction.table().currentSnapshot();
+    try {
+      if (rewrite) {
+        RewriteFiles rewriteFiles = transaction.newRewrite();
+        if (currentSnapshot != null) {
+          rewriteFiles.validateFromSnapshot(currentSnapshot.snapshotId());
+        }
+        filesAdded.values().forEach(rewriteFiles::addFile);
+        filesRemoved.values().forEach(rewriteFiles::deleteFile);
+        deletes.added.forEach(rewriteFiles::addFile);
+        deletesRemoved.values().forEach(rewriteFiles::deleteFile);
+        summary.forEach(rewriteFiles::set);
+        rewriteFiles.set(TableSyncMetadata.XTABLE_METADATA, metadata.toJson());
+        rewriteFiles.commit();
+      } else {
+        RowDelta rowDelta = transaction.newRowDelta();
+        if (currentSnapshot != null) {
+          rowDelta.validateFromSnapshot(currentSnapshot.snapshotId());
+        }
+        rowDelta.validateDeletedFiles();
+        rowDelta.validateNoConflictingDeleteFiles();
+        filesAdded.values().forEach(rowDelta::addRows);
+        filesRemoved.values().forEach(rowDelta::removeRows);
+        deletes.added.forEach(rowDelta::addDeletes);
+        deletesRemoved.values().forEach(rowDelta::removeDeletes);
+        if (!deletes.validatedDataFiles.isEmpty()) {
+          rowDelta.validateDataFilesExist(deletes.validatedDataFiles);
+        }
+        summary.forEach(rowDelta::set);
+        rowDelta.set(TableSyncMetadata.XTABLE_METADATA, metadata.toJson());
+        rowDelta.commit();
+      }
+    } catch (RuntimeException e) {
+      deleteUncommittedFiles(table.io(), deletionVectorFiles);
+      throw e;
+    }
+    return deletionVectorFiles;
+  }
+
   private static void requireDeletionVectors(Table table) {
     int formatVersion = ((HasTableOperations) table).operations().current().formatVersion();
     if (formatVersion < 3) {
