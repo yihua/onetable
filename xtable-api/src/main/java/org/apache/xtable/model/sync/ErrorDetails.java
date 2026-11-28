@@ -33,6 +33,9 @@ public class ErrorDetails {
   String errorDescription;
   // Can the client retry for this type of error (Transient error=true, persistent error=false)
   boolean canRetryOnFailure;
+  // The exception the sync failed with, for a caller in the same process that has to tell a
+  // conflict with a concurrent commit apart from other failures
+  transient Throwable cause;
 
   public static ErrorDetails create(Exception e, String errorDescription) {
     if (e == null) {
@@ -43,6 +46,7 @@ public class ErrorDetails {
         .errorMessage(e.getMessage())
         .errorDescription(errorDescription)
         .canRetryOnFailure(true)
+        .cause(e)
         .build();
   }
 }
