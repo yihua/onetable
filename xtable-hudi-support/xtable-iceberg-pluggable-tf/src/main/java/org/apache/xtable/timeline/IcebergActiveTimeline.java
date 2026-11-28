@@ -23,9 +23,12 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+
+import lombok.extern.log4j.Log4j2;
 
 import org.apache.hadoop.conf.Configuration;
 
@@ -53,7 +56,13 @@ import org.apache.xtable.iceberg.IcebergTableManager;
  * The Hudi active timeline reconstructed from the Iceberg table: an instant counts as completed
  * only when a snapshot in the current snapshot's ancestry records it, so a rolled-back snapshot
  * that is still retained in table metadata cannot resurface its instant as completed.
+ *
+ * <p>Snapshots committed by another Iceberg writer record no instant and are left out. One that
+ * changes data or delete files refuses every Hudi write, see {@link IcebergForeignSnapshots}: no
+ * instant file is written while it is in the ancestry, so a write fails before it touches data.
+ * Reads go on, and do not see its change.
  */
+@Log4j2
 public class IcebergActiveTimeline extends ActiveTimelineV2 {
   /** The actions that write data files and so publish a snapshot of their own. */
   private static final Set<String> COMMIT_ACTIONS =
@@ -132,6 +141,60 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
     super.saveToRollbackRequested(instant, metadata);
   }
 
+  /**
+   * Every new instant, and every plan, is written through here, so a write refused because of a
+   * foreign snapshot fails before it rolls anything back or writes any data file. The Iceberg table
+   * is checked as it is now rather than as it was when the instants were loaded, since a writer can
+   * hold a timeline loaded before the foreign snapshot was committed.
+   */
+  @Override
+  public <T> void createFileInMetaPath(String filename, Option<T> metadata, boolean allowOverwrite) {
+    refuseWritesAfterForeignDataChange(metaClient);
+    super.createFileInMetaPath(filename, metadata, allowOverwrite);
+  }
+
+  @Override
+  protected <T> void transitionPendingState(
+      HoodieInstant fromInstant,
+      HoodieInstant toInstant,
+      Option<T> metadata,
+      boolean allowRedundantTransitions) {
+    refuseWritesAfterForeignDataChange(metaClient);
+    super.transitionPendingState(fromInstant, toInstant, metadata, allowRedundantTransitions);
+  }
+
+  /**
+   * A foreign snapshot committed while the instant was being written is refused here, before Hudi
+   * completes the instant and its hook publishes it on top of that snapshot. The instant stays
+   * pending, and is rolled back as a failed write once the table is recovered.
+   */
+  @Override
+  protected <T> String createCompleteFileInMetaPath(
+      boolean shouldLock, HoodieInstant instant, Option<T> metadata) {
+    refuseWritesAfterForeignDataChange(metaClient);
+    return super.createCompleteFileInMetaPath(shouldLock, instant, metadata);
+  }
+
+  private static void refuseWritesAfterForeignDataChange(HoodieTableMetaClient metaClient) {
+    Optional<String> refusal = currentForeignDataChange(metaClient);
+    if (refusal.isPresent()) {
+      throw new IllegalStateException(refusal.get());
+    }
+  }
+
+  private static Optional<String> currentForeignDataChange(HoodieTableMetaClient metaClient) {
+    if (metaClient == null) {
+      return Optional.empty();
+    }
+    IcebergTableManager icebergTableManager =
+        IcebergTableManager.of((Configuration) metaClient.getStorageConf().unwrap());
+    IcebergFormatConfig formatConfig = IcebergFormatConfig.of(metaClient);
+    if (!formatConfig.tableExists(icebergTableManager, metaClient)) {
+      return Optional.empty();
+    }
+    return IcebergForeignSnapshots.refusal(formatConfig.getTable(icebergTableManager, metaClient));
+  }
+
   /** A restore left pending by a native writer is refused before it schedules any rollback. */
   @Override
   public HoodieInstant transitionRestoreRequestedToInflight(HoodieInstant requestedInstant) {
@@ -185,7 +248,15 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
           instant -> hasMarkers(metaClient, instant));
     }
     Table icebergTable = formatConfig.getTable(icebergTableManager, metaClient);
-    List<Snapshot> ancestors = IcebergSnapshotInstants.ancestorsOldestFirst(icebergTable);
+    List<Snapshot> allAncestors = IcebergSnapshotInstants.ancestorsOldestFirst(icebergTable);
+    // Reads go on past a foreign snapshot that changes data, without its change; writes are
+    // refused as they write their first instant file.
+    IcebergForeignSnapshots.refusal(icebergTable, allAncestors).ifPresent(log::warn);
+    // Snapshots another Iceberg writer committed record no instant, so they are left out.
+    List<Snapshot> ancestors =
+        allAncestors.stream()
+            .filter(IcebergSnapshotInstants::recordsInstant)
+            .collect(Collectors.toList());
     Set<String> recordedInstantKeys = new HashSet<>();
     for (Snapshot snapshot : ancestors) {
       recordedInstantKeys.add(

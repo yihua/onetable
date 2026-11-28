@@ -349,7 +349,7 @@ public class IcebergTableFormat implements HoodieTableFormat {
     HudiIncrementalTableChangeExtractor hudiTableExtractor =
         getHudiTableExtractor(metaClient, viewManager);
     Table table = icebergTable(metaClient);
-    List<Snapshot> ancestors = IcebergSnapshotInstants.ancestorsOldestFirst(table);
+    List<Snapshot> ancestors = IcebergSnapshotInstants.recordedAncestorsOldestFirst(table);
     Set<String> publishedCommitTimes = publishedCommitTimes(ancestors, metaClient);
     List<String> filesRemovedByRolledBackCommits =
         filesRemovedByCommits(

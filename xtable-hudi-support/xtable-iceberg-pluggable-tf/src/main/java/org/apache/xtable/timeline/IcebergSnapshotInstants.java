@@ -21,6 +21,7 @@ package org.apache.xtable.timeline;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import lombok.SneakyThrows;
 
@@ -59,6 +60,26 @@ public final class IcebergSnapshotInstants {
     SnapshotUtil.currentAncestors(table).forEach(ancestors::add);
     Collections.reverse(ancestors);
     return ancestors;
+  }
+
+  /**
+   * Whether the snapshot records a Hudi instant. A snapshot committed to the table through the
+   * Iceberg API by another writer, such as an append or a maintenance job, carries no XTable
+   * metadata and maps to no instant.
+   */
+  public static boolean recordsInstant(Snapshot snapshot) {
+    return TableSyncMetadata.fromJson(snapshot.summary().get(TableSyncMetadata.XTABLE_METADATA))
+        .isPresent();
+  }
+
+  /**
+   * The ancestry of the current snapshot, oldest first, without the snapshots that record no Hudi
+   * instant; see {@link #recordsInstant}.
+   */
+  public static List<Snapshot> recordedAncestorsOldestFirst(Table table) {
+    return ancestorsOldestFirst(table).stream()
+        .filter(IcebergSnapshotInstants::recordsInstant)
+        .collect(Collectors.toList());
   }
 
   @SneakyThrows
