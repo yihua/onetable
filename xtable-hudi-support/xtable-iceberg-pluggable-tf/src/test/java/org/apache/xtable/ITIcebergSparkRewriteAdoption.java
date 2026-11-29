@@ -24,6 +24,7 @@ import static org.apache.xtable.IcebergTableAssertions.icebergTable;
 import static org.apache.xtable.IcebergTableAssertions.reconstructedTimeline;
 import static org.apache.xtable.MergeOnReadAssertions.assertIcebergMatchesHudi;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.nio.file.Path;
 import java.util.List;
@@ -31,21 +32,29 @@ import java.util.Properties;
 import java.util.UUID;
 
 import org.apache.spark.SparkConf;
+import org.apache.spark.sql.DataFrameWriter;
+import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.SaveMode;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.functions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import org.apache.hudi.client.HoodieReadClient;
+import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.HoodieAvroPayload;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.config.HoodieWriteConfig;
 
+import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.spark.actions.SparkActions;
 
@@ -170,6 +179,81 @@ class ITIcebergSparkRewriteAdoption {
 
       assertIcebergMatchesHudi(spark, basePath);
       assertEquals(19, rowCount(icebergTable(basePath)));
+      assertNothingPending(reconstructedTimeline(basePath));
+    }
+  }
+
+  /**
+   * A Spark job that sets no Hudi concurrency setting writes the table while another Hudi write is
+   * in progress, as a second job does next to an ingestion. The format's defaults give the job
+   * optimistic concurrency control with a lock, so it leaves the other write alone and both commit;
+   * a job that asks for a single writer instead rolls the other write back.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void aSparkJobWithoutConcurrencySettingsLeavesAWriteInProgressAlone(boolean singleWriter) {
+    String tableName = "defaults_" + UUID.randomUUID().toString().replace("-", "_");
+    String location = tempDir.resolve("ice").resolve("db").resolve(tableName).toString();
+    Properties settings = adopting();
+    // Every writer of a table has to agree on the metadata table; both jobs here go without it.
+    settings.setProperty(HoodieMetadataConfig.ENABLE.key(), "false");
+    try (TestJavaHudiTable created =
+        TestJavaHudiTable.forStandardSchemaAtBasePath(
+            tableName, location, null, HoodieTableType.COPY_ON_WRITE, settings)) {
+      HoodieTableMetaClient metaClient = created.getMetaClient();
+      HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), settings);
+    }
+    try (TestJavaHudiTable table =
+        TestJavaHudiTable.forStandardSchemaAtBasePath(
+            tableName, location, null, HoodieTableType.COPY_ON_WRITE, settings)) {
+      String basePath = table.getBasePath();
+      table.insertRecords(10, true);
+      String instantOfOtherWrite = table.startCommit();
+
+      Dataset<Row> current = spark.read().format("hudi").load(basePath);
+      for (String column : current.columns()) {
+        if (column.startsWith("_hoodie_")
+            || column.equals(MetadataColumns.ROW_ID.name())
+            || column.equals(MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.name())) {
+          current = current.drop(column);
+        }
+      }
+      DataFrameWriter<Row> write =
+          current
+              .limit(2)
+              .withColumn("string_field", functions.lit("by spark"))
+              .write()
+              .format("hudi")
+              .option(HoodieWriteConfig.TBL_NAME.key(), tableName)
+              .option(HoodieMetadataConfig.ENABLE.key(), "false")
+              // At the table's version, since an upgrade first rolls back every pending write.
+              .option(
+                  HoodieWriteConfig.WRITE_TABLE_VERSION.key(),
+                  String.valueOf(
+                      table.getMetaClient().getTableConfig().getTableVersion().versionCode()))
+              // Spark reads the standard schema's millisecond timestamps as microseconds.
+              .option(
+                  "hoodie.write.timestamp.logical.type.overrides",
+                  "timestamp_millis_nullable_field:timestamp-millis,"
+                      + "timestamp_local_millis_nullable_field:local-timestamp-millis")
+              .mode(SaveMode.Append);
+      if (singleWriter) {
+        write = write.option(HoodieWriteConfig.WRITE_CONCURRENCY_MODE.key(), "single_writer");
+      }
+      write.save(basePath);
+
+      List<HoodieRecord<HoodieAvroPayload>> inserts = table.generateRecords(5);
+      if (singleWriter) {
+        assertThrows(
+            Throwable.class,
+            () -> table.insertRecordsWithCommitAlreadyStarted(inserts, instantOfOtherWrite, true));
+        return;
+      }
+      table.insertRecordsWithCommitAlreadyStarted(inserts, instantOfOtherWrite, true);
+      assertIcebergMatchesHudi(spark, basePath);
+      assertEquals(15, rowCount(icebergTable(basePath)));
+      assertEquals(
+          2, spark.read().format("hudi").load(basePath).where("string_field = 'by spark'").count());
       assertNothingPending(reconstructedTimeline(basePath));
     }
   }

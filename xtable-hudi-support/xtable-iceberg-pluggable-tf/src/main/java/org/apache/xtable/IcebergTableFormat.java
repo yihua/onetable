@@ -611,6 +611,12 @@ public class IcebergTableFormat implements HoodieTableFormat {
     }
   }
 
+  /** See {@link IcebergForeignWrites#writeConfigDefaults}. */
+  @Override
+  public Map<String, String> getWriteConfigDefaults(TypedProperties writeProps) {
+    return IcebergForeignWrites.writeConfigDefaults(writeProps);
+  }
+
   /**
    * Reports the Iceberg snapshot current at the start of a write as the state the write is computed
    * against, which Hudi keeps in the write's commit metadata, see {@link #BASE_SNAPSHOT_ID}. A
