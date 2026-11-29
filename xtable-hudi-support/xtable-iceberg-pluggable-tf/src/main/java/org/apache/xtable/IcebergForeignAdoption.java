@@ -29,7 +29,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.stream.Collectors;
 
 import lombok.extern.log4j.Log4j2;
 
@@ -47,6 +46,7 @@ import org.apache.parquet.hadoop.util.HadoopInputFile;
 import org.apache.hudi.common.HoodieTableFormat;
 import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieEmptyRecord;
 import org.apache.hudi.common.model.HoodieKey;
@@ -61,6 +61,7 @@ import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieAvroFileReader;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
+import org.apache.hudi.keygen.BaseKeyGenerator;
 import org.apache.hudi.keygen.KeyGenerator;
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
 import org.apache.hudi.keygen.factory.HoodieAvroKeyGeneratorFactory;
@@ -166,7 +167,7 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
     Iterator<HoodieRecord> read(StorageConfiguration<?> storageConf) {
       HoodieSchema schema = HoodieSchema.fromAvroSchema(new Schema.Parser().parse(avroSchema));
       KeyGenerator keyGenerator =
-          generatedKeyPrefix == null ? keyGenerator(keyGeneratorProps) : null;
+          keyGeneratorProps == null ? null : keyGenerator(keyGeneratorProps);
       StoragePath file = new StoragePath(path);
       List<HoodieRecord> records = new ArrayList<>();
       try (HoodieAvroFileReader reader =
@@ -182,10 +183,16 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
           if (deletedPositions.contains(current)) {
             continue;
           }
-          HoodieKey key =
-              keyGenerator == null
-                  ? new HoodieKey(generatedKeyPrefix + "_" + current, "")
-                  : keyGenerator.getKey(row);
+          HoodieKey key;
+          if (generatedKeyPrefix == null) {
+            key = keyGenerator.getKey(row);
+          } else {
+            // A table without a record key gets a key per row; its partition path is the one the
+            // table's partition fields give.
+            String partitionPath =
+                keyGenerator == null ? "" : ((BaseKeyGenerator) keyGenerator).getPartitionPath(row);
+            key = new HoodieKey(generatedKeyPrefix + "_" + current, partitionPath);
+          }
           records.add(new HoodieAvroIndexedRecord(key, row));
         }
       } catch (IOException e) {
@@ -195,9 +202,13 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
     }
   }
 
-  /** Deletes of the rows of a Hudi base file at the positions another writer deleted. */
+  /**
+   * Deletes of the rows of a Hudi base file at the positions another writer deleted, or of all its
+   * rows when another writer removed the file.
+   */
   private static final class DeleteSplit implements HoodieTableFormat.ExternalChangeSplit {
     private final String baseFile;
+    /** Null for every row. */
     private final Set<Long> positions;
 
     DeleteSplit(String baseFile, Set<Long> positions) {
@@ -248,16 +259,10 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
       String schema = tableSchema(metaClient).toString();
       boolean keyless =
           StringUtils.isNullOrEmpty(metaClient.getTableConfig().getRawRecordKeyFieldProp());
-      if (keyless && metaClient.getTableConfig().isTablePartitioned()) {
-        throw new IllegalStateException(
-            String.format(
-                "Table %s has no record key and is partitioned, and Hudi does not adopt rows other"
-                    + " writers append to such a table yet; foreign snapshots %s",
-                table.name(),
-                pending.stream().map(Snapshot::snapshotId).collect(Collectors.toList())));
-      }
       TypedProperties keyGeneratorProps =
-          keyless ? null : keyGeneratorProps(metaClient.getTableConfig(), writeProps);
+          keyless && !metaClient.getTableConfig().isTablePartitioned()
+              ? null
+              : keyGeneratorProps(metaClient.getTableConfig(), writeProps);
       for (DataFile file : appended) {
         Set<Long> deleted =
             deletedPositions(
@@ -273,6 +278,18 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
     }
     newlyDeletedPositions(table, conf, pending, liveFiles, appendedPaths, foreignDeletePaths)
         .forEach((baseFile, positions) -> splits.add(new DeleteSplit(baseFile, positions)));
+    // A rewrite or a copy-on-write DELETE, UPDATE or MERGE removes Hudi base files and adds files
+    // with their remaining rows: every key of a removed base file is deleted, and the added
+    // file's row with the same key, read by its append split, wins over the delete.
+    Set<String> removedBaseFiles = new TreeSet<>();
+    for (Snapshot snapshot : pending) {
+      for (DataFile file : snapshot.removedDataFiles(table.io())) {
+        if (FSUtils.isBaseFile(new StoragePath(file.location()))) {
+          removedBaseFiles.add(file.location());
+        }
+      }
+    }
+    removedBaseFiles.forEach(baseFile -> splits.add(new DeleteSplit(baseFile, null)));
 
     Map<Long, String> adopted = new LinkedHashMap<>();
     for (Snapshot snapshot : pending) {
@@ -290,6 +307,21 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
         Collections.singletonMap(
             ADOPTED_SNAPSHOTS, IcebergForeignSnapshots.formatAdoptedSnapshots(adopted)),
         baseState);
+  }
+
+  /**
+   * The Hudi base files the given foreign snapshots removed from the table, which the adoption's
+   * publish neither removes again nor gives deletion vectors: their rows and deletes are in the
+   * files the adoption writes.
+   */
+  static Set<String> baseFilesRemovedBy(Table table, Set<Long> adoptedSnapshotIds) {
+    Set<String> removed = new HashSet<>();
+    for (Snapshot snapshot : IcebergSnapshotInstants.ancestorsOldestFirst(table)) {
+      if (adoptedSnapshotIds.contains(snapshot.snapshotId())) {
+        snapshot.removedDataFiles(table.io()).forEach(file -> removed.add(file.location()));
+      }
+    }
+    return removed;
   }
 
   /**
@@ -446,14 +478,14 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
     List<HoodieKey> keys = new ArrayList<>();
     long position = 0;
     for (GenericRecord row : readRows(conf, baseFile, keySchema)) {
-      if (positions.contains(position++)) {
+      if (positions == null || positions.contains(position++)) {
         keys.add(
             new HoodieKey(
                 String.valueOf(row.get(HoodieRecord.RECORD_KEY_METADATA_FIELD)),
                 String.valueOf(row.get(HoodieRecord.PARTITION_PATH_METADATA_FIELD))));
       }
     }
-    if (keys.size() != positions.size()) {
+    if (positions != null && keys.size() != positions.size()) {
       throw new IllegalStateException(
           String.format(
               "Deletes of another Iceberg writer reference %d rows of %s, which has %d of them",
@@ -500,8 +532,10 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
       HoodieTableConfig tableConfig, TypedProperties writeProps) {
     TypedProperties props = TypedProperties.copy(tableConfig.getProps());
     props.putAll(writeProps);
-    props.putIfAbsent(
-        KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), tableConfig.getRecordKeyFieldProp());
+    String recordKeyFields = tableConfig.getRawRecordKeyFieldProp();
+    if (!StringUtils.isNullOrEmpty(recordKeyFields)) {
+      props.putIfAbsent(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), recordKeyFields);
+    }
     String partitionFields = tableConfig.getPartitionFieldProp();
     if (!StringUtils.isNullOrEmpty(partitionFields)) {
       props.putIfAbsent(KeyGeneratorOptions.PARTITIONPATH_FIELD_NAME.key(), partitionFields);

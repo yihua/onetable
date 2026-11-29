@@ -1,0 +1,176 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+ 
+package org.apache.xtable;
+
+import static org.apache.xtable.ITIcebergConcurrentWriters.rowCount;
+import static org.apache.xtable.IcebergTableAssertions.assertNothingPending;
+import static org.apache.xtable.IcebergTableAssertions.icebergTable;
+import static org.apache.xtable.IcebergTableAssertions.reconstructedTimeline;
+import static org.apache.xtable.MergeOnReadAssertions.assertIcebergMatchesHudi;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Properties;
+import java.util.UUID;
+
+import org.apache.spark.SparkConf;
+import org.apache.spark.sql.Row;
+import org.apache.spark.sql.SparkSession;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import org.apache.hudi.client.HoodieReadClient;
+import org.apache.hudi.common.model.HoodieAvroPayload;
+import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
+
+import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.spark.actions.SparkActions;
+
+import org.apache.xtable.hudi.HudiTestUtil;
+
+/**
+ * Another writer changes the table through Iceberg's own engine: a copy-on-write DELETE, UPDATE and
+ * MERGE, which remove Hudi base files and add files with their remaining rows, and a rewrite of the
+ * data files, as Iceberg's compaction does. On a table that adopts the changes of other writers,
+ * the next Hudi write adopts each of them, and Hudi and Iceberg readers then read the same rows.
+ */
+class ITIcebergSparkRewriteAdoption {
+  @TempDir public static Path tempDir;
+
+  private static SparkSession spark;
+
+  @BeforeAll
+  static void setupOnce() {
+    // Iceberg's own engine for the other writer's DML, without Delta's extension, which
+    // intercepts row-level statements on any table.
+    SparkConf conf =
+        HoodieReadClient.addHoodieSupport(HudiTestUtil.getSparkConf(tempDir))
+            .set(
+                "spark.sql.extensions",
+                "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions,"
+                    + "org.apache.spark.sql.hudi.HoodieSparkSessionExtension")
+            .set(
+                "spark.sql.catalog.spark_catalog",
+                "org.apache.spark.sql.hudi.catalog.HoodieCatalog")
+            .set("spark.sql.catalog.ice_path", "org.apache.iceberg.spark.SparkCatalog")
+            .set("spark.sql.catalog.ice_path.type", "hadoop")
+            .set("spark.sql.catalog.ice_path.warehouse", tempDir.resolve("ice").toString());
+    spark = SparkSession.builder().config(conf).getOrCreate();
+  }
+
+  @AfterAll
+  static void teardown() {
+    if (spark != null) {
+      spark.stop();
+    }
+  }
+
+  private static Properties adopting() {
+    Properties settings = MergeOnReadAssertions.deletionVectorTable(8);
+    settings.setProperty(
+        HoodieTableConfig.TABLE_FORMAT.key(), IcebergTableFormatWithInterleavedCommits.NAME);
+    settings.setProperty(IcebergFormatConfig.FORMAT_VERSION, "3");
+    settings.setProperty(IcebergForeignWrites.MODE, "adopt");
+    settings.setProperty("hoodie.parquet.small.file.limit", "0");
+    return settings;
+  }
+
+  @ParameterizedTest
+  @EnumSource(HoodieTableType.class)
+  void copyOnWriteDmlAndARewriteOfAnotherWriterAreAdopted(HoodieTableType tableType) {
+    String tableName = "rewrite_" + UUID.randomUUID().toString().replace("-", "_");
+    // A path-based Iceberg table keeps its metadata where a Hadoop catalog looks for it, so a Hudi
+    // table under the catalog's warehouse is the catalog table db.<name> for Spark's Iceberg SQL.
+    String location = tempDir.resolve("ice").resolve("db").resolve(tableName).toString();
+    Properties settings = adopting();
+    try (TestJavaHudiTable created =
+        TestJavaHudiTable.forStandardSchemaAtBasePath(
+            tableName, location, null, tableType, settings)) {
+      HoodieTableMetaClient metaClient = created.getMetaClient();
+      HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), settings);
+    }
+    try (TestJavaHudiTable table =
+        TestJavaHudiTable.forStandardSchemaAtBasePath(
+            tableName, location, null, tableType, settings)) {
+      String basePath = table.getBasePath();
+      List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(10, true);
+      inserts.addAll(table.insertRecords(10, true));
+      icebergTable(basePath)
+          .updateProperties()
+          .set(TableProperties.DELETE_MODE, "copy-on-write")
+          .set(TableProperties.UPDATE_MODE, "copy-on-write")
+          .set(TableProperties.MERGE_MODE, "copy-on-write")
+          .commit();
+      String iceberg = "ice_path.db." + tableName;
+      String deleted = inserts.get(0).getRecordKey();
+      String updated = inserts.get(11).getRecordKey();
+      String merged = inserts.get(12).getRecordKey();
+
+      spark.sql(String.format("DELETE FROM %s WHERE key = '%s'", iceberg, deleted));
+      spark.sql(
+          String.format(
+              "UPDATE %s SET string_field = 'updated by iceberg' WHERE key = '%s'",
+              iceberg, updated));
+      spark.sql(
+          String.format(
+              "MERGE INTO %s t USING (SELECT key FROM %s WHERE key = '%s') s ON t.key = s.key"
+                  + " WHEN MATCHED THEN UPDATE SET t.int_field = 4242",
+              iceberg, iceberg, merged));
+      assertEquals(19, rowCount(icebergTable(basePath)));
+
+      table.upsertRecords(inserts.subList(5, 6), true);
+
+      assertIcebergMatchesHudi(spark, basePath);
+      assertEquals(19, rowCount(icebergTable(basePath)));
+      List<Row> hudi =
+          spark
+              .read()
+              .format("hudi")
+              .load(basePath)
+              .where(String.format("key in ('%s', '%s', '%s')", deleted, updated, merged))
+              .select("key", "string_field", "int_field")
+              .collectAsList();
+      assertEquals(2, hudi.size(), "the deleted row is gone from Hudi: " + hudi);
+      for (Row row : hudi) {
+        if (row.getString(0).equals(updated)) {
+          assertEquals("updated by iceberg", row.getString(1));
+        } else {
+          assertEquals(4242, row.getInt(2));
+        }
+      }
+
+      SparkActions.get(spark)
+          .rewriteDataFiles(icebergTable(basePath))
+          .option("rewrite-all", "true")
+          .execute();
+      table.upsertRecords(inserts.subList(6, 7), true);
+
+      assertIcebergMatchesHudi(spark, basePath);
+      assertEquals(19, rowCount(icebergTable(basePath)));
+      assertNothingPending(reconstructedTimeline(basePath));
+    }
+  }
+}

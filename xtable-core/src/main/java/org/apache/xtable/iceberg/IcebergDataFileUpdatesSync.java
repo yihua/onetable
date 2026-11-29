@@ -649,6 +649,8 @@ public class IcebergDataFileUpdatesSync {
    *     current deletion vectors, or null for a table without deletion vectors
    * @param foreignDataFiles data files of the other writer to remove
    * @param foreignDeleteFiles delete files of the other writer to remove
+   * @param filesRemovedByOtherWriters paths of data files the other writer already removed, which
+   *     the commit neither removes again nor gives deletion vectors
    * @param summary properties to set in the snapshot summary
    * @return the deletion vector files written for the commit, see {@link #applyRowDelta}
    */
@@ -660,6 +662,7 @@ public class IcebergDataFileUpdatesSync {
       Collection<List<PartitionValue>> partitionsOfDataFiles,
       Collection<DataFile> foreignDataFiles,
       Collection<DeleteFile> foreignDeleteFiles,
+      Set<String> filesRemovedByOtherWriters,
       Map<String, String> summary,
       Schema schema,
       PartitionSpec partitionSpec,
@@ -674,6 +677,7 @@ public class IcebergDataFileUpdatesSync {
       DataFile dataFile = getDataFile(partitionSpec, schema, file);
       filesRemoved.put(dataFile.location(), dataFile);
     }
+    filesRemoved.keySet().removeAll(filesRemovedByOtherWriters);
     foreignDataFiles.forEach(file -> filesRemoved.put(file.location(), file));
     CollectedDeleteChanges deletes = new CollectedDeleteChanges();
     Set<String> deletionVectorFiles = Collections.emptySet();
@@ -691,7 +695,9 @@ public class IcebergDataFileUpdatesSync {
       for (Map.Entry<String, ? extends Collection<Long>> entry :
           deletedPositionsByDataFile.entrySet()) {
         String path = entry.getKey();
-        if (filesRemoved.containsKey(path) || entry.getValue().isEmpty()) {
+        if (filesRemoved.containsKey(path)
+            || filesRemovedByOtherWriters.contains(path)
+            || entry.getValue().isEmpty()) {
           continue;
         }
         FileScanTask liveFile = liveFiles.get(path);

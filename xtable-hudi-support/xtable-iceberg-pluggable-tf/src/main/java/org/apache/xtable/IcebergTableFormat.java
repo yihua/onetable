@@ -711,13 +711,15 @@ public class IcebergTableFormat implements HoodieTableFormat {
       target.stageRewrite();
     }
     if (adoptedSnapshots != null) {
+      Table table = icebergTable(metaClient);
+      Set<Long> adoptedIds =
+          IcebergForeignSnapshots.parseAdoptedSnapshots(adoptedSnapshots).keySet();
       IcebergForeignAdoption.LiveForeignFiles foreignFiles =
-          IcebergForeignAdoption.liveForeignFiles(
-              icebergTable(metaClient),
-              IcebergForeignSnapshots.parseAdoptedSnapshots(adoptedSnapshots).keySet());
+          IcebergForeignAdoption.liveForeignFiles(table, adoptedIds);
       target.stageAdoption(
           foreignFiles.dataFiles,
           foreignFiles.deleteFiles,
+          IcebergForeignAdoption.baseFilesRemovedBy(table, adoptedIds),
           Collections.singletonMap(IcebergForeignSnapshots.ADOPTED_SNAPSHOTS, adoptedSnapshots));
     }
     if (deletedPositionsByBaseFile != null) {

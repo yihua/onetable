@@ -381,11 +381,6 @@ public final class IcebergForeignSnapshots {
     String change =
         String.format("%s (operation %s)", String.join(", ", changes), snapshot.operation());
     List<String> reasons = new ArrayList<>();
-    if (removedDataFiles > 0) {
-      reasons.add(
-          "removed data files, as a rewrite or a copy-on-write DELETE, UPDATE or MERGE removes,"
-              + " are not adopted yet");
-    }
     if (addedDeleteFiles > 0 || removedDeleteFiles > 0) {
       List<DeleteFile> deleteFiles = new ArrayList<>();
       snapshot.addedDeleteFiles(table.io()).forEach(deleteFiles::add);

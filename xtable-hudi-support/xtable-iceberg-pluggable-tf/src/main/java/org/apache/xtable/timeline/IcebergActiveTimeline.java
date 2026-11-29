@@ -453,10 +453,20 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
     Set<String> takenInstantTimes =
         instants.stream().map(HoodieInstant::requestedTime).collect(Collectors.toSet());
     String action = metaClient.getCommitActionType();
+    // A table that does not adopt the changes of other writers shows only those adopted before.
+    boolean adopts = IcebergForeignWrites.adopts(metaClient.getTableConfig().getProps());
+    Set<Long> adopted =
+        foreignState.foreignSnapshots().stream()
+            .filter(foreign -> foreign.kind() == IcebergForeignSnapshots.Kind.ADOPTED)
+            .map(foreign -> foreign.snapshot().snapshotId())
+            .collect(Collectors.toSet());
     foreignState
         .instantTimes(takenInstantTimes)
         .forEach(
             (snapshotId, instantTime) -> {
+              if (!adopts && !adopted.contains(snapshotId)) {
+                return;
+              }
               HoodieInstant instant =
                   new HoodieInstant(
                       HoodieInstant.State.COMPLETED,

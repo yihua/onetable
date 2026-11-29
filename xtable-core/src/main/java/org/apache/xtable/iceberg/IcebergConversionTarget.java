@@ -125,6 +125,9 @@ public class IcebergConversionTarget implements ConversionTarget {
 
   private Map<String, String> stagedSummary;
 
+  /** Paths of source data files other writers removed from the table, see stageAdoption. */
+  private Set<String> stagedFilesRemovedByOtherWriters;
+
   public IcebergConversionTarget() {}
 
   IcebergConversionTarget(
@@ -445,14 +448,19 @@ public class IcebergConversionTarget implements ConversionTarget {
    *
    * @param foreignDataFiles data files of the other writer that the commit removes
    * @param foreignDeleteFiles delete files of the other writer that the commit removes
+   * @param filesRemovedByOtherWriters paths of data files of the source that the other writer
+   *     already removed from the table, which the commit neither removes again nor gives deletion
+   *     vectors
    * @param summary properties to set in the snapshot summary
    */
   public void stageAdoption(
       Collection<DataFile> foreignDataFiles,
       Collection<DeleteFile> foreignDeleteFiles,
+      Set<String> filesRemovedByOtherWriters,
       Map<String, String> summary) {
     this.stagedForeignDataFiles = foreignDataFiles;
     this.stagedForeignDeleteFiles = foreignDeleteFiles;
+    this.stagedFilesRemovedByOtherWriters = filesRemovedByOtherWriters;
     this.stagedSummary = summary;
   }
 
@@ -483,6 +491,7 @@ public class IcebergConversionTarget implements ConversionTarget {
               stagedPartitionsOfDataFiles,
               stagedForeignDataFiles,
               stagedForeignDeleteFiles,
+              stagedFilesRemovedByOtherWriters,
               stagedSummary,
               transaction.table().schema(),
               transaction.table().spec(),
@@ -683,6 +692,7 @@ public class IcebergConversionTarget implements ConversionTarget {
     stagedForeignDataFiles = null;
     stagedForeignDeleteFiles = null;
     stagedSummary = null;
+    stagedFilesRemovedByOtherWriters = null;
   }
 
   private void rollbackCorruptCommits() {
