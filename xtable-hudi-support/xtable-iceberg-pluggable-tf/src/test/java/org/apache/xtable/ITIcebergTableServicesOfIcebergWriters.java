@@ -100,9 +100,16 @@ class ITIcebergTableServicesOfIcebergWriters {
 
   @ParameterizedTest
   @EnumSource(HoodieTableType.class)
-  void rewritesThatChangeNoRowsAreToleratedAndARewriteOfDataFilesIsRefused(
+  void rewritesThatChangeNoRowsAreToleratedAndARewriteOfDataFilesIsRefusedWhenNotAdopting(
       HoodieTableType tableType) {
-    try (TestJavaHudiTable table = newTable(tableType, formatVersionThree())) {
+    Properties refusing = formatVersionThree();
+    refusing.putAll(ITIcebergForeignSnapshot.refusingForeignWrites());
+    try (TestJavaHudiTable table =
+        ITIcebergConcurrentWriters.create(
+            tempDir,
+            "services_" + UUID.randomUUID().toString().replace("-", "_"),
+            tableType,
+            refusing)) {
       String basePath = table.getBasePath();
       List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(20, true);
       table.insertRecords(20, true);

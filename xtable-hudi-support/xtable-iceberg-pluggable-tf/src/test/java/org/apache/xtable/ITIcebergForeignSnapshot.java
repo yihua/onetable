@@ -174,11 +174,11 @@ class ITIcebergForeignSnapshot {
   @Test
   void aForeignSnapshotThatChangesDataRefusesWritesUntilTheTableIsRolledBack() {
     try (TestJavaHudiTable table =
-        TestJavaHudiTable.forStandardSchema(
-            "foreign_refused_" + UUID.randomUUID().toString().replace("-", "_"),
+        ITIcebergConcurrentWriters.create(
             tempDir,
-            null,
-            HoodieTableType.COPY_ON_WRITE)) {
+            "foreign_refused_" + UUID.randomUUID().toString().replace("-", "_"),
+            HoodieTableType.COPY_ON_WRITE,
+            refusingForeignWrites())) {
       List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(10, true);
       long hudiSnapshotId = icebergTable(table.getBasePath()).currentSnapshot().snapshotId();
       List<String> completedBefore =
@@ -222,11 +222,11 @@ class ITIcebergForeignSnapshot {
   @Test
   void aForeignSnapshotCommittedDuringAWriteIsRefusedBeforeTheWriteIsPublished() {
     try (TestJavaHudiTable table =
-        TestJavaHudiTable.forStandardSchema(
-            "foreign_inflight_" + UUID.randomUUID().toString().replace("-", "_"),
+        ITIcebergConcurrentWriters.create(
             tempDir,
-            null,
-            HoodieTableType.COPY_ON_WRITE)) {
+            "foreign_inflight_" + UUID.randomUUID().toString().replace("-", "_"),
+            HoodieTableType.COPY_ON_WRITE,
+            refusingForeignWrites())) {
       List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(10, true);
       long hudiSnapshotId = icebergTable(table.getBasePath()).currentSnapshot().snapshotId();
       String commitInstant = table.startCommit();
@@ -400,5 +400,12 @@ class ITIcebergForeignSnapshot {
     Snapshot foreign = icebergTable.currentSnapshot();
     assertTrue(!IcebergSnapshotInstants.recordsInstant(foreign));
     return foreign.snapshotId();
+  }
+
+  /** A table that refuses, rather than adopts, the data changes of other writers. */
+  static Properties refusingForeignWrites() {
+    Properties properties = new Properties();
+    properties.setProperty(IcebergForeignWrites.MODE, "refuse");
+    return properties;
   }
 }

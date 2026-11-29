@@ -185,14 +185,16 @@ class ITIcebergConcurrentWriters {
 
   /**
    * An append by another Iceberg writer lands while a Hudi upsert of other data files publishes.
-   * Neither conflicts with the other, so both commit, Hudi's on top of the append. Hudi does not
-   * adopt appends yet, so the next Hudi write is refused until the append is rolled back.
+   * Neither conflicts with the other, so both commit, Hudi's on top of the append. On a table that
+   * refuses the changes of other writers, the next Hudi write is refused until the append is rolled
+   * back; ITIcebergForeignAdoption covers the adoption.
    */
   @ParameterizedTest(name = "{0}")
   @MethodSource("tableTypes")
   void aForeignAppendRacingAHudiWriteOfOtherFilesCommitsBoth(HoodieTableType tableType) {
     String tableName = "concurrent_" + UUID.randomUUID().toString().replace("-", "_");
     Properties settings = settings(false, tableName);
+    settings.putAll(ITIcebergForeignSnapshot.refusingForeignWrites());
     try (TestJavaHudiTable table = create(tableName, tableType, settings)) {
       List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(ROWS, true);
       String baseFile = onlyBaseFile(table);

@@ -627,7 +627,7 @@ public class IcebergTableFormat implements HoodieTableFormat {
     if (!IcebergForeignWrites.adopts(metaClient.getTableConfig().getProps())) {
       return Option.of(baseState);
     }
-    IcebergForeignWrites.requireConcurrentWriteSettings(metaClient, writeProps, table);
+    IcebergForeignWrites.checkConcurrentWriteSettings(metaClient, writeProps, table);
     if (table == null) {
       return Option.of(baseState);
     }
