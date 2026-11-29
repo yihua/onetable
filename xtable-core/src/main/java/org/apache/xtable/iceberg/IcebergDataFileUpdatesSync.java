@@ -137,7 +137,7 @@ public class IcebergDataFileUpdatesSync {
   /**
    * @param withoutLiveRows whether the source holds no live rows of the data file at a path, see
    *     {@link #applyRowDelta}, or null when every file the diff removes has to be in the table
-   * @param validateConcurrentDeletes whether the overwrite fails when, while it commits, another
+   * @param validateConcurrentCommits whether the overwrite fails when, while it commits, another
    *     writer removes a data file it removes or adds deletes to one; the rows the overwrite
    *     carries over from such a file would bring the deleted rows back. A file to remove that the
    *     table does not hold then fails the commit, unless {@code withoutLiveRows} confirms that it
@@ -149,7 +149,7 @@ public class IcebergDataFileUpdatesSync {
       InternalFilesDiff internalFilesDiff,
       boolean deleteOperation,
       Predicate<String> withoutLiveRows,
-      boolean validateConcurrentDeletes,
+      boolean validateConcurrentCommits,
       Schema schema,
       PartitionSpec partitionSpec,
       TableSyncMetadata metadata) {
@@ -160,7 +160,7 @@ public class IcebergDataFileUpdatesSync {
 
     Map<String, DataFile> filesRemoved =
         dataFiles(internalFilesDiff.dataFilesRemoved(), schema, partitionSpec);
-    if (validateConcurrentDeletes && withoutLiveRows != null && !filesRemoved.isEmpty()) {
+    if (validateConcurrentCommits && withoutLiveRows != null && !filesRemoved.isEmpty()) {
       Set<List<PartitionValue>> partitions = new LinkedHashSet<>();
       internalFilesDiff
           .dataFilesRemoved()
@@ -182,7 +182,7 @@ public class IcebergDataFileUpdatesSync {
         .forEach(overwriteFiles::addFile);
     filesRemoved.values().forEach(overwriteFiles::deleteFile);
     Snapshot currentSnapshot = transaction.table().currentSnapshot();
-    if (validateConcurrentDeletes && currentSnapshot != null) {
+    if (validateConcurrentCommits && currentSnapshot != null) {
       overwriteFiles.validateFromSnapshot(currentSnapshot.snapshotId());
       overwriteFiles.validateNoConflictingDeletes();
     }
@@ -279,7 +279,7 @@ public class IcebergDataFileUpdatesSync {
   }
 
   /**
-   * @param validateConcurrentDeletes whether the row delta also fails when, while it commits,
+   * @param validateConcurrentCommits whether the row delta also fails when, while it commits,
    *     another writer adds deletes to a data file it removes, or to any data file in the
    *     partitions it changes; the rows the delta carries over from such a file would bring the
    *     deleted rows back. See the other overload for the remaining parameters.
@@ -293,7 +293,7 @@ public class IcebergDataFileUpdatesSync {
       boolean replaceDeletionVectors,
       boolean deleteOperation,
       Predicate<String> withoutLiveRows,
-      boolean validateConcurrentDeletes,
+      boolean validateConcurrentCommits,
       Schema schema,
       PartitionSpec partitionSpec,
       TableSyncMetadata metadata) {
@@ -373,7 +373,7 @@ public class IcebergDataFileUpdatesSync {
       if (!filesDeletedWhole.isEmpty()) {
         // A row delta that only removes files is labelled an overwrite.
         Snapshot startingSnapshot = transaction.table().currentSnapshot();
-        if (validateConcurrentDeletes && startingSnapshot != null) {
+        if (validateConcurrentCommits && startingSnapshot != null) {
           // An overwrite that only removes files is labelled a delete as well, and it can check
           // for deletes other writers add to those files while the commit retries.
           OverwriteFiles overwrite =
@@ -404,7 +404,7 @@ public class IcebergDataFileUpdatesSync {
       rowDelta.validateFromSnapshot(currentSnapshot.snapshotId());
     }
     rowDelta.validateDeletedFiles();
-    if (validateConcurrentDeletes && (!filesRemoved.isEmpty() || !positionsToWrite.isEmpty())) {
+    if (validateConcurrentCommits && (!filesRemoved.isEmpty() || !positionsToWrite.isEmpty())) {
       Set<List<PartitionValue>> changedPartitions = new LinkedHashSet<>(partitions);
       internalFilesDiff
           .dataFilesRemoved()
@@ -607,36 +607,6 @@ public class IcebergDataFileUpdatesSync {
     }
   }
 
-  /** The delete files a commit adds and removes, applied to a row delta or collected. */
-  private interface DeleteChanges {
-    void addDeletes(DeleteFile file);
-
-    void removeDeletes(DeleteFile file);
-
-    void validateDataFilesExist(List<String> dataFiles);
-  }
-
-  private static final class CollectedDeleteChanges implements DeleteChanges {
-    private final List<DeleteFile> added = new ArrayList<>();
-    private final List<DeleteFile> removed = new ArrayList<>();
-    private final List<String> validatedDataFiles = new ArrayList<>();
-
-    @Override
-    public void addDeletes(DeleteFile file) {
-      added.add(file);
-    }
-
-    @Override
-    public void removeDeletes(DeleteFile file) {
-      removed.add(file);
-    }
-
-    @Override
-    public void validateDataFilesExist(List<String> dataFiles) {
-      validatedDataFiles.addAll(dataFiles);
-    }
-  }
-
   /**
    * Commits a files diff that adopts the changes of another Iceberg writer, together with removing
    * the data files and delete files of that writer whose rows and deletes the source commit holds.
@@ -647,11 +617,6 @@ public class IcebergDataFileUpdatesSync {
    *
    * @param deletedPositionsByDataFile row positions deleted from data files, merged into their
    *     current deletion vectors, or null for a table without deletion vectors
-   * @param foreignDataFiles data files of the other writer to remove
-   * @param foreignDeleteFiles delete files of the other writer to remove
-   * @param filesRemovedByOtherWriters paths of data files the other writer already removed, which
-   *     the commit neither removes again nor gives deletion vectors
-   * @param summary properties to set in the snapshot summary
    * @return the deletion vector files written for the commit, see {@link #applyRowDelta}
    */
   public Set<String> applyAdoption(
@@ -660,10 +625,7 @@ public class IcebergDataFileUpdatesSync {
       InternalFilesDiff internalFilesDiff,
       Map<String, ? extends Collection<Long>> deletedPositionsByDataFile,
       Collection<List<PartitionValue>> partitionsOfDataFiles,
-      Collection<DataFile> foreignDataFiles,
-      Collection<DeleteFile> foreignDeleteFiles,
-      Set<String> filesRemovedByOtherWriters,
-      Map<String, String> summary,
+      AdoptedForeignChanges adoption,
       Schema schema,
       PartitionSpec partitionSpec,
       TableSyncMetadata metadata) {
@@ -677,9 +639,12 @@ public class IcebergDataFileUpdatesSync {
       DataFile dataFile = getDataFile(partitionSpec, schema, file);
       filesRemoved.put(dataFile.location(), dataFile);
     }
+    Set<String> filesRemovedByOtherWriters = adoption.getSourceFilesRemoved();
     filesRemoved.keySet().removeAll(filesRemovedByOtherWriters);
-    foreignDataFiles.forEach(file -> filesRemoved.put(file.location(), file));
-    CollectedDeleteChanges deletes = new CollectedDeleteChanges();
+    adoption.getLiveDataFiles().forEach(file -> filesRemoved.put(file.location(), file));
+    List<DeleteFile> deletesAdded = new ArrayList<>();
+    Map<String, DeleteFile> deletesRemoved = new HashMap<>();
+    List<String> dataFilesToValidate = new ArrayList<>();
     Set<String> deletionVectorFiles = Collections.emptySet();
     if (deletedPositionsByDataFile != null && !deletedPositionsByDataFile.isEmpty()) {
       requireDeletionVectors(table);
@@ -709,7 +674,7 @@ public class IcebergDataFileUpdatesSync {
         if (liveFile != null) {
           currentDeletionVector(liveFile)
               .ifPresent(dv -> previousPositions.put(path, readPositions(table, dv)));
-          deletes.validateDataFilesExist(Collections.singletonList(path));
+          dataFilesToValidate.add(path);
         }
         positionsToWrite.put(path, entry.getValue());
       }
@@ -717,21 +682,25 @@ public class IcebergDataFileUpdatesSync {
         DeleteWriteResult written =
             writeDeletionVectors(
                 table, positionsToWrite, liveFiles, filesAdded, previousPositions, partitionSpec);
-        written.deleteFiles().forEach(deletes::addDeletes);
-        written.rewrittenDeleteFiles().forEach(deletes::removeDeletes);
+        deletesAdded.addAll(written.deleteFiles());
+        written.rewrittenDeleteFiles().forEach(file -> deletesRemoved.put(file.location(), file));
         deletionVectorFiles =
             written.deleteFiles().stream()
                 .map(DeleteFile::location)
                 .collect(Collectors.toCollection(HashSet::new));
       }
     }
-    Map<String, DeleteFile> deletesRemoved = new HashMap<>();
-    foreignDeleteFiles.forEach(file -> deletesRemoved.put(file.location(), file));
-    deletes.removed.forEach(file -> deletesRemoved.put(file.location(), file));
+    adoption.getLiveDeleteFiles().forEach(file -> deletesRemoved.put(file.location(), file));
+    Map<String, String> summary =
+        Collections.singletonMap(
+            ConcurrentForeignCommits.ADOPTED_SNAPSHOTS,
+            adoption.getSnapshotIds().stream()
+                .map(String::valueOf)
+                .collect(Collectors.joining(",")));
     boolean rewrite =
         (!filesRemoved.isEmpty() || !deletesRemoved.isEmpty())
             && (filesAdded.isEmpty() || !filesRemoved.isEmpty())
-            && (deletes.added.isEmpty() || !deletesRemoved.isEmpty());
+            && (deletesAdded.isEmpty() || !deletesRemoved.isEmpty());
     Snapshot currentSnapshot = transaction.table().currentSnapshot();
     try {
       if (rewrite) {
@@ -741,7 +710,7 @@ public class IcebergDataFileUpdatesSync {
         }
         filesAdded.values().forEach(rewriteFiles::addFile);
         filesRemoved.values().forEach(rewriteFiles::deleteFile);
-        deletes.added.forEach(rewriteFiles::addFile);
+        deletesAdded.forEach(rewriteFiles::addFile);
         deletesRemoved.values().forEach(rewriteFiles::deleteFile);
         summary.forEach(rewriteFiles::set);
         rewriteFiles.set(TableSyncMetadata.XTABLE_METADATA, metadata.toJson());
@@ -755,10 +724,10 @@ public class IcebergDataFileUpdatesSync {
         rowDelta.validateNoConflictingDeleteFiles();
         filesAdded.values().forEach(rowDelta::addRows);
         filesRemoved.values().forEach(rowDelta::removeRows);
-        deletes.added.forEach(rowDelta::addDeletes);
+        deletesAdded.forEach(rowDelta::addDeletes);
         deletesRemoved.values().forEach(rowDelta::removeDeletes);
-        if (!deletes.validatedDataFiles.isEmpty()) {
-          rowDelta.validateDataFilesExist(deletes.validatedDataFiles);
+        if (!dataFilesToValidate.isEmpty()) {
+          rowDelta.validateDataFilesExist(dataFilesToValidate);
         }
         summary.forEach(rowDelta::set);
         rowDelta.set(TableSyncMetadata.XTABLE_METADATA, metadata.toJson());

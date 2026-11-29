@@ -54,7 +54,6 @@ import org.apache.hudi.config.HoodieArchivalConfig;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.storage.StoragePath;
 
-import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.RowDelta;
@@ -66,14 +65,14 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.OutputFileFactory;
 
-import org.apache.xtable.timeline.IcebergForeignSnapshots;
+import org.apache.xtable.iceberg.ConcurrentForeignCommits;
 import org.apache.xtable.timeline.IcebergSnapshotInstants;
 
 /**
  * A snapshot committed through the Iceberg API by another writer (for example an external
  * maintenance job) has no XTable metadata in its summary and records no Hudi instant. Loading the
- * timeline, writing and archiving tolerate one that changes no data or delete files. One that does
- * refuses Hudi writes, before they touch data, until the Iceberg table is rolled back to its
+ * timeline, writing and archiving tolerate one that changes no data or delete files. One that makes
+ * a change Hudi cannot adopt refuses Hudi writes until the Iceberg table is rolled back to its
  * parent.
  */
 class ITIcebergForeignSnapshot {
@@ -172,18 +171,19 @@ class ITIcebergForeignSnapshot {
   }
 
   @Test
-  void aForeignSnapshotThatChangesDataRefusesWritesUntilTheTableIsRolledBack() {
+  void anUnadoptableForeignChangeRefusesWritesUntilTheTableIsRolledBack() {
     try (TestJavaHudiTable table =
         ITIcebergConcurrentWriters.create(
             tempDir,
             "foreign_refused_" + UUID.randomUUID().toString().replace("-", "_"),
             HoodieTableType.COPY_ON_WRITE,
-            refusingForeignWrites())) {
+            formatVersionThree())) {
       List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(10, true);
       long hudiSnapshotId = icebergTable(table.getBasePath()).currentSnapshot().snapshotId();
       List<String> completedBefore =
           completedCommitTimes(reconstructedTimeline(table.getBasePath()));
-      long foreignSnapshotId = commitForeignFileDelete(table.getBasePath());
+      long foreignSnapshotId =
+          ITIcebergConcurrentWriters.commitForeignEqualityDelete(icebergTable(table.getBasePath()));
 
       // Reads go on: the timeline loads with the same completed commits and nothing pending.
       assertEquals(
@@ -195,7 +195,7 @@ class ITIcebergForeignSnapshot {
               assertThrows(
                   Exception.class, () -> table.upsertRecords(inserts.subList(0, 2), true)));
       assertTrue(message.contains("Iceberg snapshot " + foreignSnapshotId), message);
-      assertTrue(message.contains("removes 1 data file (operation delete)"), message);
+      assertTrue(message.contains("Hudi cannot apply equality deletes"), message);
       assertTrue(message.contains("rollbackTo(" + hudiSnapshotId + ")"), message);
       // The refused write left no instant and no snapshot behind.
       assertNothingPending(reconstructedTimeline(table.getBasePath()));
@@ -215,22 +215,23 @@ class ITIcebergForeignSnapshot {
   }
 
   /**
-   * A foreign snapshot committed after a Hudi write started is refused at the write's next instant
-   * transition, at the latest when it completes, so the write is never published on top of it. It
-   * stays pending until the Iceberg table is rolled back, and is then rolled back in Hudi.
+   * A change Hudi cannot adopt, committed after a Hudi write started, is refused before the write
+   * is published on top of it. The write stays pending until the Iceberg table is rolled back, and
+   * is then rolled back in Hudi.
    */
   @Test
-  void aForeignSnapshotCommittedDuringAWriteIsRefusedBeforeTheWriteIsPublished() {
+  void anUnadoptableForeignChangeCommittedDuringAWriteIsRefusedBeforeTheWriteIsPublished() {
     try (TestJavaHudiTable table =
         ITIcebergConcurrentWriters.create(
             tempDir,
             "foreign_inflight_" + UUID.randomUUID().toString().replace("-", "_"),
             HoodieTableType.COPY_ON_WRITE,
-            refusingForeignWrites())) {
+            formatVersionThree())) {
       List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(10, true);
       long hudiSnapshotId = icebergTable(table.getBasePath()).currentSnapshot().snapshotId();
       String commitInstant = table.startCommit();
-      long foreignSnapshotId = commitForeignFileDelete(table.getBasePath());
+      long foreignSnapshotId =
+          ITIcebergConcurrentWriters.commitForeignEqualityDelete(icebergTable(table.getBasePath()));
       List<HoodieRecord<HoodieAvroPayload>> more = table.generateRecords(5);
       String message =
           refusalMessage(
@@ -261,14 +262,11 @@ class ITIcebergForeignSnapshot {
    * A deletion vector that another Iceberg writer adds to a Hudi base file, as a merge-on-read
    * DELETE through Iceberg does, is adopted by the next Hudi write: before its own commit, the Java
    * write client rewrites the base file without the deleted rows, as a commit that Iceberg records
-   * as a rewrite. Until then the foreign snapshot shows as a completed commit, and Hudi still reads
-   * the deleted rows.
+   * as a rewrite. Until then Hudi still reads the deleted rows.
    */
   @Test
   void aForeignDeletionVectorIsAdoptedByTheNextWrite() {
-    Properties properties = new Properties();
-    properties.setProperty(IcebergFormatConfig.FORMAT_VERSION, "3");
-    properties.setProperty(IcebergForeignWrites.MODE, "adopt");
+    Properties properties = formatVersionThree();
     try (TestJavaHudiTable table =
         ITIcebergConcurrentWriters.create(
             tempDir,
@@ -283,7 +281,7 @@ class ITIcebergForeignSnapshot {
       assertEquals(
           10, hudiRecordKeys(table).size(), "Hudi reads the rows until it adopts the delete");
       assertNothingPending(reconstructedTimeline(table.getBasePath()));
-      assertEquals(2, completedCommitTimes(reconstructedTimeline(table.getBasePath())).size());
+      assertEquals(1, completedCommitTimes(reconstructedTimeline(table.getBasePath())).size());
 
       table.upsertRecords(inserts.subList(5, 7), true);
       Set<String> hudiKeys = hudiRecordKeys(table);
@@ -293,12 +291,9 @@ class ITIcebergForeignSnapshot {
       Table icebergTable = icebergTable(table.getBasePath());
       Snapshot adoption = icebergTable.snapshot(icebergTable.currentSnapshot().parentId());
       assertEquals("replace", adoption.operation());
-      assertTrue(
-          IcebergForeignSnapshots.parseAdoptedSnapshots(
-                  adoption.summary().get(IcebergForeignSnapshots.ADOPTED_SNAPSHOTS))
-              .containsKey(foreignSnapshotId));
+      assertTrue(ConcurrentForeignCommits.adoptedSnapshotIds(adoption).contains(foreignSnapshotId));
       assertNothingPending(reconstructedTimeline(table.getBasePath()));
-      assertEquals(4, completedCommitTimes(reconstructedTimeline(table.getBasePath())).size());
+      assertEquals(3, completedCommitTimes(reconstructedTimeline(table.getBasePath())).size());
     }
   }
 
@@ -373,18 +368,6 @@ class ITIcebergForeignSnapshot {
     throw new AssertionError("the write failed without the foreign-snapshot refusal", thrown);
   }
 
-  /** Removes one of the table's data files through the Iceberg API, as another writer could. */
-  private static long commitForeignFileDelete(String basePath) {
-    Table icebergTable = icebergTable(basePath);
-    DataFile file =
-        icebergTable.currentSnapshot().addedDataFiles(icebergTable.io()).iterator().next();
-    icebergTable.newDelete().deleteFile(file).commit();
-    icebergTable.refresh();
-    Snapshot foreign = icebergTable.currentSnapshot();
-    assertTrue(!IcebergSnapshotInstants.recordsInstant(foreign));
-    return foreign.snapshotId();
-  }
-
   /** Hudi bounds archival by the metadata table's compaction, so it runs without one here. */
   private static Properties withoutMetadataTable() {
     Properties properties = new Properties();
@@ -402,10 +385,9 @@ class ITIcebergForeignSnapshot {
     return foreign.snapshotId();
   }
 
-  /** A table that refuses, rather than adopts, the data changes of other writers. */
-  static Properties refusingForeignWrites() {
+  private static Properties formatVersionThree() {
     Properties properties = new Properties();
-    properties.setProperty(IcebergForeignWrites.MODE, "refuse");
+    properties.setProperty(IcebergFormatConfig.FORMAT_VERSION, "3");
     return properties;
   }
 }

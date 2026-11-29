@@ -25,8 +25,10 @@ import static org.apache.xtable.IcebergTableAssertions.reconstructedTimeline;
 import static org.apache.xtable.MergeOnReadAssertions.assertIcebergMatchesHudi;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
 import java.util.UUID;
@@ -40,6 +42,7 @@ import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.functions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -53,6 +56,7 @@ import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieWriteConflictException;
 
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.TableProperties;
@@ -102,7 +106,6 @@ class ITIcebergSparkRewriteAdoption {
     settings.setProperty(
         HoodieTableConfig.TABLE_FORMAT.key(), IcebergTableFormatWithInterleavedCommits.NAME);
     settings.setProperty(IcebergFormatConfig.FORMAT_VERSION, "3");
-    settings.setProperty(IcebergForeignWrites.MODE, "adopt");
     settings.setProperty("hoodie.parquet.small.file.limit", "0");
     return settings;
   }
@@ -181,6 +184,114 @@ class ITIcebergSparkRewriteAdoption {
       assertEquals(19, rowCount(icebergTable(basePath)));
       assertNothingPending(reconstructedTimeline(basePath));
     }
+  }
+
+  /**
+   * On a merge-on-read table, Hudi updates a row by deleting it from its base file and writing the
+   * new version to another file. A copy-on-write DELETE of another writer then replaces that base
+   * file. Adopting it deletes only the rows the base file still held, so the updated rows stay.
+   */
+  @Test
+  void aCopyOnWriteDeleteOfABaseFileWithUpdatedRowsKeepsTheUpdates() {
+    String tableName = "rewrite_" + UUID.randomUUID().toString().replace("-", "_");
+    try (TestJavaHudiTable table = newTable(tableName, HoodieTableType.MERGE_ON_READ)) {
+      String basePath = table.getBasePath();
+      List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(10, true);
+      table.upsertRecords(inserts.subList(0, 2), true);
+      copyOnWriteDml(basePath);
+      spark.sql(
+          String.format(
+              "DELETE FROM %s WHERE key = '%s'",
+              icebergName(tableName), inserts.get(9).getRecordKey()));
+      assertEquals(9, rowCount(icebergTable(basePath)));
+
+      table.upsertRecords(inserts.subList(5, 6), true);
+
+      assertIcebergMatchesHudi(spark, basePath);
+      assertEquals(9, rowCount(icebergTable(basePath)));
+      assertEquals(
+          2,
+          spark
+              .read()
+              .format("hudi")
+              .load(basePath)
+              .where(
+                  String.format(
+                      "key in ('%s', '%s')",
+                      inserts.get(0).getRecordKey(), inserts.get(1).getRecordKey()))
+              .count(),
+          "the rows Hudi updated before the delete must stay");
+    }
+  }
+
+  /**
+   * Another writer appends rows and, while the next Hudi write adopts them, deletes one with a
+   * copy-on-write DELETE that replaces the appended file. The adoption fails as a conflict rather
+   * than keep the deleted row, and the next write adopts both changes.
+   */
+  @Test
+  void aDeleteOfAnAppendedRowWhileItIsAdoptedIsNotLost() throws Exception {
+    String tableName = "rewrite_" + UUID.randomUUID().toString().replace("-", "_");
+    try (TestJavaHudiTable table = newTable(tableName, HoodieTableType.COPY_ON_WRITE)) {
+      String basePath = table.getBasePath();
+      List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(10, true);
+      copyOnWriteDml(basePath);
+      String iceberg = icebergName(tableName);
+      List<String> sourceKeys = new ArrayList<>();
+      inserts.subList(0, 3).forEach(record -> sourceKeys.add("'" + record.getRecordKey() + "'"));
+      spark
+          .table(iceberg)
+          .where("key in (" + String.join(", ", sourceKeys) + ")")
+          .withColumn("key", functions.concat(functions.col("key"), functions.lit("-appended")))
+          .writeTo(iceberg)
+          .append();
+      String deleted = inserts.get(0).getRecordKey() + "-appended";
+      IcebergTableFormatWithInterleavedCommits.BEFORE_NEXT_PUBLISH.put(
+          table.getMetaClient().getBasePath().toString(),
+          () -> spark.sql(String.format("DELETE FROM %s WHERE key = '%s'", iceberg, deleted)));
+
+      Throwable failure =
+          assertThrows(Throwable.class, () -> table.upsertRecords(inserts.subList(5, 6), true));
+      assertTrue(
+          ITIcebergConcurrentWriters.hasCause(failure, HoodieWriteConflictException.class),
+          failure.toString());
+      table.upsertRecords(inserts.subList(6, 7), true);
+
+      assertIcebergMatchesHudi(spark, basePath);
+      assertEquals(12, rowCount(icebergTable(basePath)));
+      assertEquals(
+          0,
+          spark.read().format("hudi").load(basePath).where("key = '" + deleted + "'").count(),
+          "the row the other writer deleted must stay deleted");
+    }
+  }
+
+  private static TestJavaHudiTable newTable(String tableName, HoodieTableType tableType) {
+    // A path-based Iceberg table keeps its metadata where a Hadoop catalog looks for it, so a Hudi
+    // table under the catalog's warehouse is the catalog table db.<name> for Spark's Iceberg SQL.
+    String location = tempDir.resolve("ice").resolve("db").resolve(tableName).toString();
+    Properties settings = adopting();
+    try (TestJavaHudiTable created =
+        TestJavaHudiTable.forStandardSchemaAtBasePath(
+            tableName, location, null, tableType, settings)) {
+      HoodieTableMetaClient metaClient = created.getMetaClient();
+      HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), settings);
+    }
+    return TestJavaHudiTable.forStandardSchemaAtBasePath(
+        tableName, location, null, tableType, settings);
+  }
+
+  private static String icebergName(String tableName) {
+    return "ice_path.db." + tableName;
+  }
+
+  private static void copyOnWriteDml(String basePath) {
+    icebergTable(basePath)
+        .updateProperties()
+        .set(TableProperties.DELETE_MODE, "copy-on-write")
+        .set(TableProperties.UPDATE_MODE, "copy-on-write")
+        .set(TableProperties.MERGE_MODE, "copy-on-write")
+        .commit();
   }
 
   /**

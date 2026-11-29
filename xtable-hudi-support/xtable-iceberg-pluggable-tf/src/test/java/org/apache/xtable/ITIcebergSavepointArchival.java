@@ -65,16 +65,6 @@ class ITIcebergSavepointArchival {
       String savepointed =
           table.getMetaClient().reloadActiveTimeline().lastInstant().get().requestedTime();
       table.getWriteClient().savepoint(savepointed, "user", "pin the first commit");
-      String tag = IcebergTableFormat.savepointTag(savepointed);
-      Table tagged = icebergTable(table.getBasePath());
-      assertTrue(
-          tagged.refs().containsKey(tag), "the savepoint must tag its snapshot: " + tagged.refs());
-      assertEquals(
-          HoodieTimeline.SAVEPOINT_ACTION,
-          IcebergSnapshotInstants.recordedInstant(
-                  tagged.snapshot(tagged.refs().get(tag).snapshotId()),
-                  table.getMetaClient().getInstantGenerator())
-              .getAction());
       // Upserts rewrite the file group, so the clean that archival depends on has work to do.
       for (int i = 0; i < 5; i++) {
         table.upsertRecords(inserts, true);
@@ -90,8 +80,6 @@ class ITIcebergSavepointArchival {
       table.getWriteClient().archive();
 
       Table icebergTable = icebergTable(table.getBasePath());
-      assertFalse(
-          icebergTable.refs().containsKey(tag), "the deleted savepoint's tag must be dropped");
       Set<String> activeInstantKeys = activeInstantKeys(table.getMetaClient());
       List<HoodieInstant> retained =
           StreamSupport.stream(icebergTable.snapshots().spliterator(), false)

@@ -28,7 +28,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.stream.Collectors;
 
 import lombok.extern.log4j.Log4j2;
 
@@ -79,7 +81,8 @@ import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.util.ContentFileUtil;
 
 import org.apache.xtable.exception.ReadException;
-import org.apache.xtable.timeline.IcebergForeignSnapshots;
+import org.apache.xtable.iceberg.AdoptedForeignChanges;
+import org.apache.xtable.iceberg.ConcurrentForeignCommits;
 import org.apache.xtable.timeline.IcebergSnapshotInstants;
 
 /**
@@ -91,33 +94,26 @@ import org.apache.xtable.timeline.IcebergSnapshotInstants;
  * delete of the old row and an append of the new one, becomes an upsert of the new row, as Hudi
  * lets a record with data win over a delete of the same key. On a table without a record key the
  * appended rows get keys of their own, made of the plan's snapshot, the split and the row position.
- * The commit is published to Iceberg as a rewrite that also removes the adopted data and delete
- * files, see {@link #liveForeignFiles}.
+ * A Hudi base file another writer replaced, by a copy-on-write DELETE, UPDATE or MERGE or a rewrite
+ * of the data files, gives a delete of every row it still held; the replacing file's rows, read by
+ * its append split, win over those deletes. The commit is published to Iceberg as a rewrite that
+ * also removes the adopted data and delete files, see {@link #adoptedChanges}.
  */
 @Log4j2
 final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges {
   /**
-   * Extra metadata of the adoption commit: the adopted foreign snapshots, in the form of {@link
-   * IcebergForeignSnapshots#ADOPTED_SNAPSHOTS}.
+   * Extra metadata of the adoption commit: the ids of the adopted foreign snapshots, separated by
+   * commas, which its Iceberg snapshot records under the same key.
    */
-  static final String ADOPTED_SNAPSHOTS = IcebergForeignSnapshots.ADOPTED_SNAPSHOTS;
+  static final String ADOPTED_SNAPSHOTS = ConcurrentForeignCommits.ADOPTED_SNAPSHOTS;
 
   private final List<HoodieTableFormat.ExternalChangeSplit> splits;
   private final Map<String, String> extraMetadata;
-  private final Map<String, String> baseState;
 
   private IcebergForeignAdoption(
-      List<HoodieTableFormat.ExternalChangeSplit> splits,
-      Map<String, String> extraMetadata,
-      Map<String, String> baseState) {
+      List<HoodieTableFormat.ExternalChangeSplit> splits, Map<String, String> extraMetadata) {
     this.splits = splits;
     this.extraMetadata = extraMetadata;
-    this.baseState = baseState;
-  }
-
-  @Override
-  public Map<String, String> getBaseState() {
-    return baseState;
   }
 
   @Override
@@ -203,22 +199,33 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
   }
 
   /**
-   * Deletes of the rows of a Hudi base file at the positions another writer deleted, or of all its
-   * rows when another writer removed the file.
+   * Deletes of the rows of a Hudi base file at the positions another writer deleted, or, when
+   * another writer replaced the file, of every row it held but the ones Hudi had deleted: Hudi
+   * deletes a row from its base file as it moves the row's new version to another file.
    */
   private static final class DeleteSplit implements HoodieTableFormat.ExternalChangeSplit {
     private final String baseFile;
-    /** Null for every row. */
     private final Set<Long> positions;
+    /** Whether {@link #positions} are the rows to keep rather than the rows to delete. */
+    private final boolean allBut;
 
-    DeleteSplit(String baseFile, Set<Long> positions) {
+    private DeleteSplit(String baseFile, Set<Long> positions, boolean allBut) {
       this.baseFile = baseFile;
       this.positions = positions;
+      this.allBut = allBut;
+    }
+
+    static DeleteSplit rowsAt(String baseFile, Set<Long> positions) {
+      return new DeleteSplit(baseFile, positions, false);
+    }
+
+    static DeleteSplit rowsNotAt(String baseFile, Set<Long> positions) {
+      return new DeleteSplit(baseFile, positions, true);
     }
 
     Iterator<HoodieRecord> read(Configuration conf) {
       List<HoodieRecord> deletes = new ArrayList<>();
-      for (HoodieKey key : keysAt(conf, baseFile, positions)) {
+      for (HoodieKey key : keysAt(conf, baseFile, positions, allBut)) {
         deletes.add(new HoodieEmptyRecord<>(key, HoodieRecord.HoodieRecordType.AVRO));
       }
       return deletes.iterator();
@@ -228,16 +235,12 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
   /**
    * @param table the table as the write starts, whose current snapshot the plan is computed against
    * @param pending the foreign snapshots to adopt, oldest first
-   * @param instantTimes the instant time of each foreign snapshot, by id
-   * @param baseState the base state of the plan, see {@link IcebergForeignWrites#baseState}
    */
   static IcebergForeignAdoption plan(
       Table table,
       HoodieTableMetaClient metaClient,
       TypedProperties writeProps,
-      List<Snapshot> pending,
-      Map<Long, String> instantTimes,
-      Map<String, String> baseState) {
+      List<Snapshot> pending) {
     Map<String, FileScanTask> liveFiles = liveFiles(table);
     Configuration conf = new Configuration((Configuration) metaClient.getStorageConf().unwrap());
 
@@ -276,73 +279,112 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
                 keyless ? table.currentSnapshot().snapshotId() + "_" + splits.size() : null));
       }
     }
-    newlyDeletedPositions(table, conf, pending, liveFiles, appendedPaths, foreignDeletePaths)
-        .forEach((baseFile, positions) -> splits.add(new DeleteSplit(baseFile, positions)));
-    // A rewrite or a copy-on-write DELETE, UPDATE or MERGE removes Hudi base files and adds files
-    // with their remaining rows: every key of a removed base file is deleted, and the added
-    // file's row with the same key, read by its append split, wins over the delete.
-    Set<String> removedBaseFiles = new TreeSet<>();
-    for (Snapshot snapshot : pending) {
-      for (DataFile file : snapshot.removedDataFiles(table.io())) {
-        if (FSUtils.isBaseFile(new StoragePath(file.location()))) {
-          removedBaseFiles.add(file.location());
-        }
-      }
-    }
-    removedBaseFiles.forEach(baseFile -> splits.add(new DeleteSplit(baseFile, null)));
+    Map<String, List<DeleteFile>> hudiDeletesRemoved =
+        hudiDeletesRemovedBy(table, pending, liveFiles.keySet(), foreignDeletePaths);
+    newlyDeletedPositions(
+            table, conf, pending, liveFiles, appendedPaths, foreignDeletePaths, hudiDeletesRemoved)
+        .forEach((baseFile, positions) -> splits.add(DeleteSplit.rowsAt(baseFile, positions)));
+    replacedBaseFiles(table, conf, pending, foreignDeletePaths, hudiDeletesRemoved)
+        .forEach(
+            (baseFile, deletedByHudi) ->
+                splits.add(DeleteSplit.rowsNotAt(baseFile, deletedByHudi)));
 
-    Map<Long, String> adopted = new LinkedHashMap<>();
-    for (Snapshot snapshot : pending) {
-      adopted.put(snapshot.snapshotId(), instantTimes.get(snapshot.snapshotId()));
-    }
+    List<Long> adopted = pending.stream().map(Snapshot::snapshotId).collect(Collectors.toList());
     log.info(
         "Adopting foreign Iceberg snapshots {} of table {}: {} data files appended, {} base files"
             + " with deletes",
-        adopted.keySet(),
+        adopted,
         table.name(),
         appended.size(),
         splits.size() - appended.size());
     return new IcebergForeignAdoption(
         splits,
         Collections.singletonMap(
-            ADOPTED_SNAPSHOTS, IcebergForeignSnapshots.formatAdoptedSnapshots(adopted)),
-        baseState);
+            ADOPTED_SNAPSHOTS,
+            adopted.stream().map(String::valueOf).collect(Collectors.joining(","))));
   }
 
   /**
-   * The Hudi base files the given foreign snapshots removed from the table, which the adoption's
-   * publish neither removes again nor gives deletion vectors: their rows and deletes are in the
-   * files the adoption writes.
+   * For each Hudi base file the pending snapshots replaced, the positions of the rows Hudi had
+   * deleted from it as it was replaced, read from the deletes it had in the snapshot before.
    */
-  static Set<String> baseFilesRemovedBy(Table table, Set<Long> adoptedSnapshotIds) {
-    Set<String> removed = new HashSet<>();
-    for (Snapshot snapshot : IcebergSnapshotInstants.ancestorsOldestFirst(table)) {
-      if (adoptedSnapshotIds.contains(snapshot.snapshotId())) {
-        snapshot.removedDataFiles(table.io()).forEach(file -> removed.add(file.location()));
+  private static Map<String, Set<Long>> replacedBaseFiles(
+      Table table,
+      Configuration conf,
+      List<Snapshot> pending,
+      Set<String> foreignDeletePaths,
+      Map<String, List<DeleteFile>> hudiDeletesRemoved) {
+    Map<String, Set<Long>> replaced = new TreeMap<>();
+    for (Snapshot snapshot : pending) {
+      Map<String, FileScanTask> before = null;
+      for (DataFile file : snapshot.removedDataFiles(table.io())) {
+        String path = file.location();
+        if (!FSUtils.isBaseFile(new StoragePath(path)) || replaced.containsKey(path)) {
+          continue;
+        }
+        if (before == null) {
+          before =
+              snapshot.parentId() == null ? new HashMap<>() : liveFiles(table, snapshot.parentId());
+        }
+        List<DeleteFile> hudiDeletes =
+            new ArrayList<>(hudiDeletesRemoved.getOrDefault(path, Collections.emptyList()));
+        FileScanTask task = before.get(path);
+        if (task != null) {
+          task.deletes().stream()
+              .filter(deleteFile -> !foreignDeletePaths.contains(deleteFile.location()))
+              .forEach(hudiDeletes::add);
+        }
+        replaced.put(path, deletedPositions(table, conf, hudiDeletes, path));
+      }
+    }
+    return replaced;
+  }
+
+  /**
+   * The delete files of Hudi that the pending snapshots removed, by the data file they delete rows
+   * of: a deletion vector of another writer replaces the one Hudi wrote for the same file and
+   * carries its positions over.
+   */
+  private static Map<String, List<DeleteFile>> hudiDeletesRemovedBy(
+      Table table,
+      List<Snapshot> pending,
+      Set<String> liveDataFiles,
+      Set<String> foreignDeletePaths) {
+    Map<String, List<DeleteFile>> removed = new HashMap<>();
+    for (Snapshot snapshot : pending) {
+      for (DeleteFile file : snapshot.removedDeleteFiles(table.io())) {
+        if (foreignDeletePaths.contains(file.location())) {
+          continue;
+        }
+        for (String dataFile : referencedDataFiles(file, liveDataFiles)) {
+          removed.computeIfAbsent(dataFile, path -> new ArrayList<>()).add(file);
+        }
       }
     }
     return removed;
   }
 
   /**
-   * The data files and delete files that the given foreign snapshots added and that the current
-   * snapshot still holds, which the snapshot of their adoption removes: their rows and deletes are
-   * in the Hudi base and log files the adoption wrote.
+   * The changes of the given foreign snapshots, which their adoption commit holds, as its publish
+   * stages them: the data files they appended and did not remove again, of which it removes the
+   * ones still live together with their live delete files, and the Hudi base files they removed,
+   * which it neither removes again nor gives deletion vectors.
    */
-  static LiveForeignFiles liveForeignFiles(Table table, Set<Long> adoptedSnapshotIds) {
+  static AdoptedForeignChanges adoptedChanges(Table table, Set<Long> adoptedSnapshotIds) {
     Map<String, FileScanTask> liveFiles = liveFiles(table);
     Set<String> liveDeletes = new HashSet<>();
     liveFiles.values().forEach(task -> task.deletes().forEach(f -> liveDeletes.add(f.location())));
-    List<DataFile> dataFiles = new ArrayList<>();
+    Map<String, DataFile> appended = new LinkedHashMap<>();
+    Set<String> removed = new HashSet<>();
     List<DeleteFile> deleteFiles = new ArrayList<>();
     for (Snapshot snapshot : IcebergSnapshotInstants.ancestorsOldestFirst(table)) {
       if (!adoptedSnapshotIds.contains(snapshot.snapshotId())) {
         continue;
       }
-      for (DataFile file : snapshot.addedDataFiles(table.io())) {
-        if (liveFiles.containsKey(file.location())) {
-          dataFiles.add(file);
-        }
+      snapshot.addedDataFiles(table.io()).forEach(file -> appended.put(file.location(), file));
+      for (DataFile file : snapshot.removedDataFiles(table.io())) {
+        removed.add(file.location());
+        appended.remove(file.location());
       }
       for (DeleteFile file : snapshot.addedDeleteFiles(table.io())) {
         if (liveDeletes.contains(file.location())) {
@@ -350,18 +392,16 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
         }
       }
     }
-    return new LiveForeignFiles(dataFiles, deleteFiles);
-  }
-
-  /** See {@link #liveForeignFiles}. */
-  static final class LiveForeignFiles {
-    final List<DataFile> dataFiles;
-    final List<DeleteFile> deleteFiles;
-
-    LiveForeignFiles(List<DataFile> dataFiles, List<DeleteFile> deleteFiles) {
-      this.dataFiles = dataFiles;
-      this.deleteFiles = deleteFiles;
-    }
+    return AdoptedForeignChanges.builder()
+        .snapshotIds(adoptedSnapshotIds)
+        .readDataFiles(new HashSet<>(appended.keySet()))
+        .liveDataFiles(
+            appended.values().stream()
+                .filter(file -> liveFiles.containsKey(file.location()))
+                .collect(Collectors.toList()))
+        .liveDeleteFiles(deleteFiles)
+        .sourceFilesRemoved(removed)
+        .build();
   }
 
   /**
@@ -375,17 +415,12 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
       List<Snapshot> pending,
       Map<String, FileScanTask> liveFiles,
       Set<String> appendedPaths,
-      Set<String> foreignDeletePaths) {
-    Map<String, List<DeleteFile>> removedByPending = new HashMap<>();
+      Set<String> foreignDeletePaths,
+      Map<String, List<DeleteFile>> removedByPending) {
     Set<String> touched = new TreeSet<>();
     for (Snapshot snapshot : pending) {
       for (DeleteFile file : snapshot.addedDeleteFiles(table.io())) {
         touched.addAll(referencedDataFiles(file, liveFiles.keySet()));
-      }
-      for (DeleteFile file : snapshot.removedDeleteFiles(table.io())) {
-        for (String dataFile : referencedDataFiles(file, liveFiles.keySet())) {
-          removedByPending.computeIfAbsent(dataFile, path -> new ArrayList<>()).add(file);
-        }
       }
     }
     Map<String, Set<Long>> positions = new LinkedHashMap<>();
@@ -418,11 +453,15 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
   }
 
   private static Map<String, FileScanTask> liveFiles(Table table) {
+    return table.currentSnapshot() == null
+        ? new HashMap<>()
+        : liveFiles(table, table.currentSnapshot().snapshotId());
+  }
+
+  private static Map<String, FileScanTask> liveFiles(Table table, long snapshotId) {
     Map<String, FileScanTask> liveFiles = new HashMap<>();
-    if (table.currentSnapshot() == null) {
-      return liveFiles;
-    }
-    try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
+    try (CloseableIterable<FileScanTask> tasks =
+        table.newScan().useSnapshot(snapshotId).planFiles()) {
       tasks.forEach(task -> liveFiles.put(task.file().location(), task));
     } catch (IOException e) {
       throw new ReadException("Failed to plan the live files of " + table.name(), e);
@@ -467,8 +506,12 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
     }
   }
 
-  /** The record keys of a Hudi base file at the given positions. */
-  private static List<HoodieKey> keysAt(Configuration conf, String baseFile, Set<Long> positions) {
+  /**
+   * The record keys of a Hudi base file at the given positions, or, with {@code allBut}, at every
+   * other position.
+   */
+  private static List<HoodieKey> keysAt(
+      Configuration conf, String baseFile, Set<Long> positions, boolean allBut) {
     Schema keySchema =
         SchemaBuilder.record("keys")
             .fields()
@@ -478,14 +521,14 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
     List<HoodieKey> keys = new ArrayList<>();
     long position = 0;
     for (GenericRecord row : readRows(conf, baseFile, keySchema)) {
-      if (positions == null || positions.contains(position++)) {
+      if (positions.contains(position++) != allBut) {
         keys.add(
             new HoodieKey(
                 String.valueOf(row.get(HoodieRecord.RECORD_KEY_METADATA_FIELD)),
                 String.valueOf(row.get(HoodieRecord.PARTITION_PATH_METADATA_FIELD))));
       }
     }
-    if (positions != null && keys.size() != positions.size()) {
+    if (!allBut && keys.size() != positions.size()) {
       throw new IllegalStateException(
           String.format(
               "Deletes of another Iceberg writer reference %d rows of %s, which has %d of them",

@@ -63,8 +63,8 @@ import org.apache.iceberg.spark.actions.SparkActions;
  * Iceberg's own table services run on a table the format writes. Hudi owns file deletion and
  * snapshot expiry, so the format turns garbage collection off and Iceberg's snapshot expiry and
  * orphan file removal refuse to run, while the format's own expiry still runs, without another
- * reader ever seeing garbage collection on. Rewrites that change no rows are tolerated; a rewrite
- * of data files is not adopted yet and refuses Hudi writes until the table is rolled back.
+ * reader ever seeing garbage collection on. Rewrites of manifests and position deletes are ignored,
+ * and a rewrite of data files is adopted by the next Hudi write.
  */
 class ITIcebergTableServicesOfIcebergWriters {
   @TempDir public static Path tempDir;
@@ -100,16 +100,13 @@ class ITIcebergTableServicesOfIcebergWriters {
 
   @ParameterizedTest
   @EnumSource(HoodieTableType.class)
-  void rewritesThatChangeNoRowsAreToleratedAndARewriteOfDataFilesIsRefusedWhenNotAdopting(
-      HoodieTableType tableType) {
-    Properties refusing = formatVersionThree();
-    refusing.putAll(ITIcebergForeignSnapshot.refusingForeignWrites());
+  void icebergRewritesRunBetweenHudiWrites(HoodieTableType tableType) {
     try (TestJavaHudiTable table =
         ITIcebergConcurrentWriters.create(
             tempDir,
             "services_" + UUID.randomUUID().toString().replace("-", "_"),
             tableType,
-            refusing)) {
+            formatVersionThree())) {
       String basePath = table.getBasePath();
       List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(20, true);
       table.insertRecords(20, true);
@@ -126,16 +123,10 @@ class ITIcebergTableServicesOfIcebergWriters {
           .rewriteDataFiles(icebergTable(basePath))
           .option("rewrite-all", "true")
           .execute();
-      Table rewritten = icebergTable(basePath);
-      assertTrue(rewritten.currentSnapshot().snapshotId() != beforeRewrite);
-      Throwable refused =
-          assertThrows(Throwable.class, () -> table.upsertRecords(inserts.subList(0, 2), true));
-      assertTrue(
-          messages(refused).contains("rollbackTo(" + beforeRewrite + ")"), messages(refused));
-
-      rewritten.manageSnapshots().rollbackTo(beforeRewrite).commit();
+      assertTrue(icebergTable(basePath).currentSnapshot().snapshotId() != beforeRewrite);
       table.upsertRecords(inserts.subList(0, 2), true);
       assertIcebergMatchesHudi(spark, basePath);
+      assertNothingPending(reconstructedTimeline(basePath));
     }
   }
 
@@ -193,6 +184,47 @@ class ITIcebergTableServicesOfIcebergWriters {
         }
       }
       assertTrue(withGcOn.isEmpty(), "metadata versions with garbage collection on: " + withGcOn);
+      table.upsertRecords(inserts.subList(0, 2), true);
+      assertNothingPending(reconstructedTimeline(basePath));
+    }
+  }
+
+  /**
+   * A data file another writer appended is removed from the table when Hudi adopts its rows, and
+   * deleted from storage once the format's expiry removes the snapshots that still hold it.
+   */
+  @Test
+  void anAdoptedFileOfAnotherWriterIsDeletedWhenItsSnapshotsExpire() {
+    Properties properties = formatVersionThree();
+    properties.setProperty(HoodieMetadataConfig.ENABLE.key(), "false");
+    try (TestJavaHudiTable table =
+        TestJavaHudiTable.forStandardSchema(
+            "services_" + UUID.randomUUID().toString().replace("-", "_"),
+            tempDir,
+            null,
+            HoodieTableType.COPY_ON_WRITE,
+            HoodieArchivalConfig.newBuilder().archiveCommitsWith(2, 3).build(),
+            properties)) {
+      String basePath = table.getBasePath();
+      List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(10, true);
+      ITIcebergConcurrentWriters.commitForeignAppendOfACopy(
+          icebergTable(basePath), table.getAllLatestBaseFilePaths().get(0));
+      Table withAppend = icebergTable(basePath);
+      String appended =
+          withAppend.currentSnapshot().addedDataFiles(withAppend.io()).iterator().next().location();
+      table.upsertRecords(inserts, true);
+      assertTrue(
+          withAppend.io().newInputFile(appended).exists(),
+          "the snapshot of the append still holds the file");
+      for (int i = 0; i < 4; i++) {
+        table.upsertRecords(inserts, true);
+      }
+      table.clean();
+      table.getWriteClient().archive();
+
+      assertFalse(
+          withAppend.io().newInputFile(appended).exists(),
+          "the adopted file must be deleted once no retained snapshot holds it: " + appended);
       table.upsertRecords(inserts.subList(0, 2), true);
       assertNothingPending(reconstructedTimeline(basePath));
     }

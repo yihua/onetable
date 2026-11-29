@@ -31,6 +31,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Properties;
+import java.util.Set;
 import java.util.UUID;
 
 import org.apache.spark.api.java.JavaSparkContext;
@@ -49,7 +50,7 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 
 import org.apache.iceberg.Snapshot;
 
-import org.apache.xtable.timeline.IcebergForeignSnapshots;
+import org.apache.xtable.iceberg.ConcurrentForeignCommits;
 
 /**
  * The Spark write client adopts the changes of other Iceberg writers by reading the plan's splits
@@ -80,7 +81,6 @@ class ITIcebergSparkForeignAdoption {
   void foreignDeletesAndAppendsAreAdoptedOnTheExecutors(HoodieTableType tableType) {
     Properties settings = MergeOnReadAssertions.deletionVectorTable(8);
     settings.setProperty(IcebergFormatConfig.FORMAT_VERSION, "3");
-    settings.setProperty(IcebergForeignWrites.MODE, "adopt");
     settings.setProperty("hoodie.parquet.small.file.limit", "0");
     String tableName = "spark_adoption_" + UUID.randomUUID().toString().replace("-", "_");
     try (TestSparkHudiTable created =
@@ -104,11 +104,8 @@ class ITIcebergSparkForeignAdoption {
       assertEquals(37, rowCount(icebergTable(basePath)));
       boolean adoptedBoth = false;
       for (Snapshot snapshot : icebergTable(basePath).snapshots()) {
-        String adopted = snapshot.summary().get(IcebergForeignSnapshots.ADOPTED_SNAPSHOTS);
-        adoptedBoth |=
-            adopted != null
-                && IcebergForeignSnapshots.parseAdoptedSnapshots(adopted).keySet().contains(delete)
-                && IcebergForeignSnapshots.parseAdoptedSnapshots(adopted).keySet().contains(append);
+        Set<Long> adopted = ConcurrentForeignCommits.adoptedSnapshotIds(snapshot);
+        adoptedBoth |= adopted.contains(delete) && adopted.contains(append);
       }
       assertTrue(adoptedBoth, "one adoption commit must adopt both foreign snapshots");
       assertNothingPending(reconstructedTimeline(basePath));

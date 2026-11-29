@@ -52,7 +52,7 @@ import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 
-import org.apache.xtable.timeline.IcebergForeignSnapshots;
+import org.apache.xtable.iceberg.ConcurrentForeignCommits;
 
 /**
  * On a table that adopts the changes of other Iceberg writers, a Hudi write first adopts the
@@ -70,7 +70,6 @@ class ITIcebergForeignAdoption {
     settings.setProperty(
         HoodieTableConfig.TABLE_FORMAT.key(), IcebergTableFormatWithInterleavedCommits.NAME);
     settings.setProperty(IcebergFormatConfig.FORMAT_VERSION, "3");
-    settings.setProperty(IcebergForeignWrites.MODE, "adopt");
     settings.setProperty(HudiPositionalDeleteExtractor.UPDATES_AS_DELETES_AND_INSERTS, "true");
     settings.setProperty("hoodie.index.type", "SIMPLE");
     settings.setProperty("hoodie.parquet.small.file.limit", "0");
@@ -171,9 +170,7 @@ class ITIcebergForeignAdoption {
       assertAdopted(icebergTable(basePath), foreign);
       int adoptions = 0;
       for (Snapshot snapshot : icebergTable(basePath).snapshots()) {
-        String adopted = snapshot.summary().get(IcebergForeignSnapshots.ADOPTED_SNAPSHOTS);
-        if (adopted != null
-            && IcebergForeignSnapshots.parseAdoptedSnapshots(adopted).containsKey(foreign)) {
+        if (ConcurrentForeignCommits.adoptedSnapshotIds(snapshot).contains(foreign)) {
           adoptions++;
         }
       }
@@ -257,11 +254,7 @@ class ITIcebergForeignAdoption {
   private static void assertAdopted(Table icebergTable, long foreignSnapshotId) {
     boolean adopted = false;
     for (Snapshot snapshot : icebergTable.snapshots()) {
-      String value = snapshot.summary().get(IcebergForeignSnapshots.ADOPTED_SNAPSHOTS);
-      adopted |=
-          value != null
-              && IcebergForeignSnapshots.parseAdoptedSnapshots(value)
-                  .containsKey(foreignSnapshotId);
+      adopted |= ConcurrentForeignCommits.adoptedSnapshotIds(snapshot).contains(foreignSnapshotId);
     }
     assertTrue(adopted, "foreign snapshot " + foreignSnapshotId + " was not adopted");
   }

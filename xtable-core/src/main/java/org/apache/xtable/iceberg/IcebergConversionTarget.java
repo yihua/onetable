@@ -36,8 +36,6 @@ import lombok.extern.log4j.Log4j2;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 
-import org.apache.iceberg.DataFile;
-import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.ExpireSnapshots;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.MetadataColumns;
@@ -112,21 +110,11 @@ public class IcebergConversionTarget implements ConversionTarget {
   /** Whether the next files diff is validated against commits of other writers. */
   private boolean stagedConcurrencyValidation;
 
-  /** The snapshot the next files diff was computed from, or null when unknown. */
-  private Long stagedBaseSnapshotId;
-
   /** Table properties set by the next sync, over the ones it sets by default. */
   private Map<String, String> stagedTableProperties = Collections.emptyMap();
 
-  /** Data and delete files of another writer that the next diff adopts, or null. */
-  private Collection<DataFile> stagedForeignDataFiles;
-
-  private Collection<DeleteFile> stagedForeignDeleteFiles;
-
-  private Map<String, String> stagedSummary;
-
-  /** Paths of source data files other writers removed from the table, see stageAdoption. */
-  private Set<String> stagedFilesRemovedByOtherWriters;
+  /** The changes of other writers that the next diff adopts, or null. */
+  private AdoptedForeignChanges stagedAdoption;
 
   public IcebergConversionTarget() {}
 
@@ -421,17 +409,13 @@ public class IcebergConversionTarget implements ConversionTarget {
 
   /**
    * Validates the next {@link #syncFilesForDiff} against the commits of writers other than XTable:
-   * the ones committed since the given snapshot, from which the source computed the diff, and up to
-   * the snapshot the diff is staged against, see {@link ConcurrentForeignCommits}, and those
-   * committed while the transaction commits, with Iceberg's validations. A conflict fails the sync
-   * with a {@link org.apache.iceberg.exceptions.ValidationException}.
-   *
-   * @param baseSnapshotId the snapshot the source state of the diff was computed from, or null when
-   *     unknown, in which case only the commits during the transaction's commit are checked
+   * the ones in the staged snapshot's ancestry that no XTable commit adopted, see {@link
+   * ConcurrentForeignCommits}, and those committed while the transaction commits, with Iceberg's
+   * validations. A conflict fails the sync with a {@link
+   * org.apache.iceberg.exceptions.ValidationException}.
    */
-  public void stageConcurrencyValidation(Long baseSnapshotId) {
+  public void stageConcurrencyValidation() {
     this.stagedConcurrencyValidation = true;
-    this.stagedBaseSnapshotId = baseSnapshotId;
   }
 
   /**
@@ -444,44 +428,30 @@ public class IcebergConversionTarget implements ConversionTarget {
 
   /**
    * Marks the next {@link #syncFilesForDiff} as the diff of a source commit that adopts the changes
-   * of another writer of the Iceberg table, see {@link IcebergDataFileUpdatesSync#applyAdoption}.
-   *
-   * @param foreignDataFiles data files of the other writer that the commit removes
-   * @param foreignDeleteFiles delete files of the other writer that the commit removes
-   * @param filesRemovedByOtherWriters paths of data files of the source that the other writer
-   *     already removed from the table, which the commit neither removes again nor gives deletion
-   *     vectors
-   * @param summary properties to set in the snapshot summary
+   * of other writers of the Iceberg table, see {@link IcebergDataFileUpdatesSync#applyAdoption}.
    */
-  public void stageAdoption(
-      Collection<DataFile> foreignDataFiles,
-      Collection<DeleteFile> foreignDeleteFiles,
-      Set<String> filesRemovedByOtherWriters,
-      Map<String, String> summary) {
-    this.stagedForeignDataFiles = foreignDataFiles;
-    this.stagedForeignDeleteFiles = foreignDeleteFiles;
-    this.stagedFilesRemovedByOtherWriters = filesRemovedByOtherWriters;
-    this.stagedSummary = summary;
+  public void stageAdoption(AdoptedForeignChanges adoption) {
+    this.stagedAdoption = adoption;
   }
 
   @Override
   public void syncFilesForDiff(InternalFilesDiff internalFilesDiff) {
-    if (stagedConcurrencyValidation && stagedBaseSnapshotId != null) {
+    if (stagedConcurrencyValidation) {
       Set<String> touched = new HashSet<>();
       internalFilesDiff.dataFilesRemoved().forEach(file -> touched.add(file.getPhysicalPath()));
       if (stagedDeletedPositions != null) {
         touched.addAll(stagedDeletedPositions.keySet());
       }
-      if (stagedForeignDataFiles != null) {
-        stagedForeignDataFiles.forEach(file -> touched.add(file.location()));
+      if (stagedAdoption != null) {
+        touched.addAll(stagedAdoption.getReadDataFiles());
       }
       ConcurrentForeignCommits.validate(
           ((HasTableOperations) transaction.table()).operations().current(),
           table.io(),
-          stagedBaseSnapshotId,
+          stagedAdoption == null ? Collections.emptySet() : stagedAdoption.getSnapshotIds(),
           touched);
     }
-    if (stagedForeignDataFiles != null) {
+    if (stagedAdoption != null) {
       uncommittedDeletionVectorFiles =
           dataFileUpdatesExtractor.applyAdoption(
               table,
@@ -489,10 +459,7 @@ public class IcebergConversionTarget implements ConversionTarget {
               internalFilesDiff,
               stagedDeletedPositions,
               stagedPartitionsOfDataFiles,
-              stagedForeignDataFiles,
-              stagedForeignDeleteFiles,
-              stagedFilesRemovedByOtherWriters,
-              stagedSummary,
+              stagedAdoption,
               transaction.table().schema(),
               transaction.table().spec(),
               tableSyncMetadata);
@@ -590,11 +557,19 @@ public class IcebergConversionTarget implements ConversionTarget {
   /**
    * Data files belong to the source table and are never deleted here. Deletion vector files are
    * written by this target next to them, so they are deleted once no retained snapshot references
-   * them.
+   * them. So are the files of other Iceberg writers when the table places them apart from the
+   * source's files, under a data location other than the base path: the source commit that adopted
+   * them holds their rows.
    */
   private void safeDelete(String file) {
+    String dataLocation = table.properties().get(TableProperties.WRITE_DATA_LOCATION);
+    boolean otherWritersFile =
+        dataLocation != null
+            && !new Path(dataLocation).equals(new Path(basePath))
+            && file.startsWith(new Path(dataLocation) + "/");
     if (file.startsWith(new Path(basePath) + METADATA_DIR_PATH)
-        || file.endsWith(DELETION_VECTOR_FILE_EXTENSION)) {
+        || file.endsWith(DELETION_VECTOR_FILE_EXTENSION)
+        || otherWritersFile) {
       table.io().deleteFile(file);
     }
   }
@@ -687,12 +662,8 @@ public class IcebergConversionTarget implements ConversionTarget {
     stagedDataFilesWithoutLiveRows = null;
     stagedRewrite = false;
     stagedConcurrencyValidation = false;
-    stagedBaseSnapshotId = null;
     stagedTableProperties = Collections.emptyMap();
-    stagedForeignDataFiles = null;
-    stagedForeignDeleteFiles = null;
-    stagedSummary = null;
-    stagedFilesRemovedByOtherWriters = null;
+    stagedAdoption = null;
   }
 
   private void rollbackCorruptCommits() {

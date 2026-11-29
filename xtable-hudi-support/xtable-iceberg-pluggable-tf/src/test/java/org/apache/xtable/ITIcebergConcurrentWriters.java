@@ -184,41 +184,6 @@ class ITIcebergConcurrentWriters {
   }
 
   /**
-   * An append by another Iceberg writer lands while a Hudi upsert of other data files publishes.
-   * Neither conflicts with the other, so both commit, Hudi's on top of the append. On a table that
-   * refuses the changes of other writers, the next Hudi write is refused until the append is rolled
-   * back; ITIcebergForeignAdoption covers the adoption.
-   */
-  @ParameterizedTest(name = "{0}")
-  @MethodSource("tableTypes")
-  void aForeignAppendRacingAHudiWriteOfOtherFilesCommitsBoth(HoodieTableType tableType) {
-    String tableName = "concurrent_" + UUID.randomUUID().toString().replace("-", "_");
-    Properties settings = settings(false, tableName);
-    settings.putAll(ITIcebergForeignSnapshot.refusingForeignWrites());
-    try (TestJavaHudiTable table = create(tableName, tableType, settings)) {
-      List<HoodieRecord<HoodieAvroPayload>> inserts = table.insertRecords(ROWS, true);
-      String baseFile = onlyBaseFile(table);
-      Supplier<Table> iceberg = () -> icebergTable(table.getBasePath());
-      long[] foreignSnapshot = new long[1];
-      IcebergTableFormatWithInterleavedCommits.BEFORE_NEXT_PUBLISH.put(
-          table.getMetaClient().getBasePath().toString(),
-          () -> foreignSnapshot[0] = commitForeignAppendOfACopy(iceberg.get(), baseFile));
-
-      table.upsertRecords(inserts.subList(0, 2), true);
-
-      Table afterHudi = iceberg.get();
-      assertTrue(foreignSnapshot[0] != 0);
-      assertEquals(foreignSnapshot[0], afterHudi.currentSnapshot().parentId().longValue());
-      assertEquals(2L * ROWS, rowCount(afterHudi), "both the Hudi rows and the appended copy");
-      Throwable refused =
-          assertThrows(Throwable.class, () -> table.upsertRecords(inserts.subList(0, 2), true));
-      assertTrue(
-          causeMessages(refused).contains("Iceberg snapshot " + foreignSnapshot[0]),
-          causeMessages(refused));
-    }
-  }
-
-  /**
    * The writer dies after Hudi completed the instant and before the Iceberg commit. The instant is
    * pending, since no snapshot records it, and its rollback leaves Iceberg as it was.
    */
@@ -408,8 +373,9 @@ class ITIcebergConcurrentWriters {
 
   /**
    * A merge-on-read update writes the new version of a row to a new data file, which an equality
-   * delete committed by another writer before it does not apply to. The update's publish fails on
-   * that delete instead of keeping a row the other writer deleted.
+   * delete committed by another writer before it does not apply to. Hudi cannot adopt equality
+   * deletes, so the update's publish is refused, naming the delete, instead of keeping a row the
+   * other writer deleted.
    */
   @Test
   void aMergeOnReadUpdateFailsOnAForeignEqualityDelete() {
@@ -424,7 +390,9 @@ class ITIcebergConcurrentWriters {
           () -> foreign[0] = commitForeignEqualityDelete(icebergTable(basePath)));
       Throwable failure =
           assertThrows(Throwable.class, () -> table.upsertRecords(inserts.subList(0, 1), true));
-      assertTrue(hasCause(failure, HoodieWriteConflictException.class), failure.toString());
+      assertTrue(
+          causeMessages(failure).contains("Iceberg snapshot " + foreign[0]),
+          causeMessages(failure));
       assertEquals(foreign[0], icebergTable(basePath).currentSnapshot().snapshotId());
     }
   }
@@ -460,9 +428,42 @@ class ITIcebergConcurrentWriters {
   }
 
   /**
+   * A clustering is planned, another writer deletes a row of the file group it rewrites, and a Hudi
+   * write of other files publishes on top of the delete before the clustering completes. The
+   * clustering fails as a conflict rather than bring the deleted row back.
+   */
+  @ParameterizedTest(name = "{0}")
+  @MethodSource("tableTypes")
+  void aClusteringPlannedBeforeAForeignDeleteOfItsFileFailsAfterAnotherHudiCommit(
+      HoodieTableType tableType) {
+    String tableName = "concurrent_" + UUID.randomUUID().toString().replace("-", "_");
+    Properties settings = settings(false, tableName);
+    settings.setProperty("hoodie.parquet.small.file.limit", "0");
+    try (TestJavaHudiTable table = create(tableName, tableType, settings)) {
+      String basePath = table.getBasePath();
+      table.insertRecords(ROWS, true);
+      String baseFile = onlyBaseFile(table);
+      String clustering = table.onlyScheduleClustering();
+      String otherWrite = table.startCommit();
+      commitForeignDelete(icebergTable(basePath), baseFile, null, 0);
+      table.insertRecordsWithCommitAlreadyStarted(table.generateRecords(ROWS), otherWrite, true);
+      assertEquals(2L * ROWS - 1, rowCount(icebergTable(basePath)));
+
+      Throwable failure =
+          assertThrows(Throwable.class, () -> table.completeScheduledClustering(clustering));
+
+      assertTrue(hasCause(failure, HoodieWriteConflictException.class), failure.toString());
+      assertEquals(
+          2L * ROWS - 1,
+          rowCount(icebergTable(basePath)),
+          "the clustering must not bring back the row the foreign writer deleted");
+    }
+  }
+
+  /**
    * Records, through the Iceberg API, an equality delete file of another writer; only its metadata.
    */
-  private static long commitForeignEqualityDelete(Table icebergTable) {
+  static long commitForeignEqualityDelete(Table icebergTable) {
     int keyField = icebergTable.schema().findField("key").fieldId();
     icebergTable
         .newRowDelta()

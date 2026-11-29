@@ -68,7 +68,6 @@ import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.TableMetadataFactory;
 import org.apache.hudi.storage.StoragePath;
 
-import org.apache.iceberg.ManageSnapshots;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
@@ -122,20 +121,11 @@ public class IcebergTableFormat implements HoodieTableFormat {
   private static final String CUSTOM_KEY_GENERATOR_SIMPLE_PARTITION_TYPE = "SIMPLE";
 
   /**
-   * The commit metadata key of the Iceberg snapshot a Hudi write computed its changes from, the
-   * snapshot current when the write started. The write's publish fails on a commit of another
-   * Iceberg writer since then that conflicts with it.
-   */
-  public static final String BASE_SNAPSHOT_ID = "xtable.base-snapshot-id";
-
-  /**
    * Where writers other than Hudi place the data files of a table this format creates: a sibling of
    * Hudi's partition directories that Hudi's file listing never takes for a partition, as it holds
    * no partition metadata.
    */
   static final String FOREIGN_DATA_DIRECTORY = "iceberg-data";
-
-  private static final String SAVEPOINT_TAG_PREFIX = "hudi-savepoint-";
 
   private transient TableFormatSync tableFormatSync;
 
@@ -183,6 +173,7 @@ public class IcebergTableFormat implements HoodieTableFormat {
       FileSystemViewManager viewManager) {
     IcebergRowLineage.requireRowLineageInRewrittenBaseFiles(
         commitMetadata, completedInstant, engineContext, metaClient, rowLineage);
+    refuseUnadoptableChanges(metaClient);
     HudiIncrementalTableChangeExtractor hudiTableExtractor =
         getHudiTableExtractor(metaClient, viewManager);
     IncrementalTableChanges changes =
@@ -204,30 +195,21 @@ public class IcebergTableFormat implements HoodieTableFormat {
         positionalDeletes::holdsNoLiveRows,
         rewrite,
         true,
-        baseSnapshotId(commitMetadata, metaClient),
         commitMetadata.getMetadata(IcebergForeignAdoption.ADOPTED_SNAPSHOTS));
   }
 
   /**
-   * The snapshot the commit's changes were computed from: the one the write recorded when it
-   * started, or else the newest snapshot that records a Hudi instant, which is the state Hudi saw
-   * as long as no writer published on top of a snapshot of another writer meanwhile. Null when the
-   * table has no snapshot yet.
+   * A change of another writer that Hudi cannot adopt, committed while the instant was written,
+   * fails the instant before it is published on top of the change. The instant stays pending, and
+   * is rolled back as a failed write once the table is recovered.
    */
-  private static Long baseSnapshotId(
-      HoodieCommitMetadata commitMetadata, HoodieTableMetaClient metaClient) {
-    String recorded = commitMetadata.getMetadata(BASE_SNAPSHOT_ID);
-    if (recorded != null && !recorded.isEmpty()) {
-      return Long.parseLong(recorded);
+  private static void refuseUnadoptableChanges(HoodieTableMetaClient metaClient) {
+    if (icebergTableExists(metaClient)) {
+      Optional<String> refusal = IcebergForeignSnapshots.state(icebergTable(metaClient)).refusal();
+      if (refusal.isPresent()) {
+        throw new IllegalStateException(refusal.get());
+      }
     }
-    if (!icebergTableExists(metaClient)) {
-      return null;
-    }
-    List<Snapshot> recordedAncestors =
-        IcebergSnapshotInstants.recordedAncestorsOldestFirst(icebergTable(metaClient));
-    return recordedAncestors.isEmpty()
-        ? null
-        : recordedAncestors.get(recordedAncestors.size() - 1).snapshotId();
   }
 
   /**
@@ -254,40 +236,6 @@ public class IcebergTableFormat implements HoodieTableFormat {
     HudiIncrementalTableChangeExtractor hudiTableExtractor =
         getHudiTableExtractor(metaClient, viewManager);
     completeInstant(metaClient, hudiTableExtractor.extractTableChanges(completedInstant));
-    dropTagsOfDeletedSavepoints(metaClient);
-  }
-
-  /** The name of the Iceberg tag that marks the snapshot of a Hudi savepoint. */
-  static String savepointTag(String savepointTime) {
-    return SAVEPOINT_TAG_PREFIX + savepointTime;
-  }
-
-  /**
-   * Hudi tells a table format about a new savepoint but not about a deleted one, so the tags of
-   * savepoints no longer on the timeline are dropped as the table is cleaned and archived, before
-   * the snapshots they kept can expire.
-   */
-  private static void dropTagsOfDeletedSavepoints(HoodieTableMetaClient metaClient) {
-    Table table = icebergTable(metaClient);
-    Set<String> savepoints =
-        metaClient
-            .reloadActiveTimeline()
-            .getSavePointTimeline()
-            .filterCompletedInstants()
-            .getInstantsAsStream()
-            .map(instant -> savepointTag(instant.requestedTime()))
-            .collect(Collectors.toSet());
-    List<String> stale =
-        table.refs().entrySet().stream()
-            .filter(ref -> ref.getValue().isTag())
-            .map(Map.Entry::getKey)
-            .filter(name -> name.startsWith(SAVEPOINT_TAG_PREFIX) && !savepoints.contains(name))
-            .collect(Collectors.toList());
-    if (!stale.isEmpty()) {
-      ManageSnapshots manageSnapshots = table.manageSnapshots();
-      stale.forEach(manageSnapshots::removeTag);
-      manageSnapshots.commit();
-    }
   }
 
   @Override
@@ -299,29 +247,14 @@ public class IcebergTableFormat implements HoodieTableFormat {
     HudiIncrementalTableChangeExtractor hudiTableExtractor =
         getHudiTableExtractor(metaClient, viewManager);
     InternalTable internalTable =
-        hudiTableExtractor.getTableExtractor().table(metaClient, lastHudiInstant(metaClient));
+        hudiTableExtractor
+            .getTableExtractor()
+            .table(
+                metaClient,
+                metaClient.getActiveTimeline().filterCompletedInstants().lastInstant().get());
     List<HoodieInstant> archived = archivedInstants.get();
-    dropTagsOfDeletedSavepoints(metaClient);
     archiveInstants(metaClient, internalTable, archived);
     requireArchivedCommitsCompactedInMetadataTable(engineContext, metaClient, archived);
-  }
-
-  /**
-   * The latest completed instant Hudi wrote, which carries the table's schema; an instant that
-   * stands for a snapshot of another writer carries none.
-   */
-  private static HoodieInstant lastHudiInstant(HoodieTableMetaClient metaClient) {
-    HoodieTimeline completed = metaClient.getActiveTimeline().filterCompletedInstants();
-    List<HoodieInstant> instants = completed.getInstants();
-    for (int i = instants.size() - 1; i >= 0; i--) {
-      HoodieInstant instant = instants.get(i);
-      if (!(metaClient.getActiveTimeline() instanceof IcebergActiveTimeline)
-          || !((IcebergActiveTimeline) metaClient.getActiveTimeline())
-              .isForeignSnapshotInstant(instant)) {
-        return instant;
-      }
-    }
-    return completed.lastInstant().get();
   }
 
   /**
@@ -486,7 +419,6 @@ public class IcebergTableFormat implements HoodieTableFormat {
           positionalDeletes::holdsNoLiveRows,
           false,
           false,
-          null,
           null);
     } else {
       completeInstant(metaClient, changes);
@@ -582,61 +514,29 @@ public class IcebergTableFormat implements HoodieTableFormat {
     HudiIncrementalTableChangeExtractor hudiTableExtractor =
         getHudiTableExtractor(metaClient, viewManager);
     completeInstant(metaClient, hudiTableExtractor.extractTableChanges(instant));
-    tagSavepoint(metaClient, instant);
   }
 
-  /**
-   * Tags the snapshot of a savepoint, so that Iceberg readers can travel to it by name and no
-   * expiry removes it while the savepoint exists.
-   */
-  private static void tagSavepoint(HoodieTableMetaClient metaClient, HoodieInstant savepoint) {
-    Table table = icebergTable(metaClient);
-    List<Snapshot> ancestors = IcebergSnapshotInstants.recordedAncestorsOldestFirst(table);
-    for (int i = ancestors.size() - 1; i >= 0; i--) {
-      HoodieInstant recorded =
-          IcebergSnapshotInstants.recordedInstant(
-              ancestors.get(i), metaClient.getInstantGenerator());
-      if (HoodieTimeline.SAVEPOINT_ACTION.equals(recorded.getAction())
-          && recorded.requestedTime().equals(savepoint.requestedTime())) {
-        String tag = savepointTag(savepoint.requestedTime());
-        ManageSnapshots manageSnapshots = table.manageSnapshots();
-        if (table.refs().containsKey(tag)) {
-          manageSnapshots.replaceTag(tag, ancestors.get(i).snapshotId());
-        } else {
-          manageSnapshots.createTag(tag, ancestors.get(i).snapshotId());
-        }
-        manageSnapshots.commit();
-        return;
-      }
-    }
-  }
-
-  /** See {@link IcebergForeignWrites#writeConfigDefaults}. */
+  /** See {@link IcebergConcurrencyDefaults#writeConfigDefaults}. */
   @Override
   public Map<String, String> getWriteConfigDefaults(TypedProperties writeProps) {
-    return IcebergForeignWrites.writeConfigDefaults(writeProps);
+    return IcebergConcurrencyDefaults.writeConfigDefaults(writeProps);
   }
 
   /**
-   * Reports the Iceberg snapshot current at the start of a write as the state the write is computed
-   * against, which Hudi keeps in the write's commit metadata, see {@link #BASE_SNAPSHOT_ID}. A
-   * table written by several writers at once also has its concurrency settings checked here, the
-   * first point the format sees the writer's configuration.
+   * The changes of other Iceberg writers that Hudi has not adopted yet, see {@link
+   * IcebergForeignSnapshots}, as the plan of the commit that adopts them before a write.
+   *
+   * @throws IllegalStateException when another writer made a change Hudi cannot adopt
    */
   @Override
   public Option<ExternalChanges> getExternalChanges(
       HoodieEngineContext engineContext,
       HoodieTableMetaClient metaClient,
       TypedProperties writeProps) {
-    Table table = icebergTableExists(metaClient) ? icebergTable(metaClient) : null;
-    ExternalChanges baseState = IcebergForeignWrites.baseState(table);
-    if (!IcebergForeignWrites.adopts(metaClient.getTableConfig().getProps())) {
-      return Option.of(baseState);
+    if (!icebergTableExists(metaClient)) {
+      return Option.empty();
     }
-    IcebergForeignWrites.checkConcurrentWriteSettings(metaClient, writeProps, table);
-    if (table == null) {
-      return Option.of(baseState);
-    }
+    Table table = icebergTable(metaClient);
     IcebergForeignSnapshots.State state = IcebergForeignSnapshots.state(table);
     Optional<String> refusal = state.refusal();
     if (refusal.isPresent()) {
@@ -644,21 +544,12 @@ public class IcebergTableFormat implements HoodieTableFormat {
     }
     List<Snapshot> pending = state.pendingAdoption();
     if (pending.isEmpty()) {
-      return Option.of(baseState);
+      return Option.empty();
     }
-    Map<Long, String> instantTimes =
-        ((IcebergActiveTimeline) metaClient.reloadActiveTimeline()).foreignSnapshotInstantTimes();
-    Set<Long> pendingIds = pending.stream().map(Snapshot::snapshotId).collect(Collectors.toSet());
-    if (!instantTimes.keySet().containsAll(pendingIds)) {
-      throw new IllegalStateException(
-          String.format(
-              "Iceberg table %s changed while Hudi planned the adoption of snapshots %s of another"
-                  + " writer; retry the write",
-              table.name(), pendingIds));
-    }
-    return Option.of(
-        IcebergForeignAdoption.plan(
-            table, metaClient, writeProps, pending, instantTimes, baseState.getBaseState()));
+    // The adopted rows are read with the table's latest schema, which the write client's meta
+    // client may not have loaded yet.
+    metaClient.reloadActiveTimeline();
+    return Option.of(IcebergForeignAdoption.plan(table, metaClient, writeProps, pending));
   }
 
   @Override
@@ -672,7 +563,7 @@ public class IcebergTableFormat implements HoodieTableFormat {
   }
 
   private void completeInstant(HoodieTableMetaClient metaClient, IncrementalTableChanges changes) {
-    completeInstant(metaClient, changes, null, false, false, null, false, false, null, null);
+    completeInstant(metaClient, changes, null, false, false, null, false, false, null);
   }
 
   /**
@@ -689,10 +580,8 @@ public class IcebergTableFormat implements HoodieTableFormat {
    *     publishes as a replace
    * @param validateConcurrentCommits whether the commit is validated against the commits of other
    *     Iceberg writers, see {@link IcebergConversionTarget#stageConcurrencyValidation}
-   * @param baseSnapshotId the snapshot the commit's changes were computed from, or null when the
-   *     table had none
    * @param adoptedSnapshots the foreign snapshots the instant adopts, see {@link
-   *     IcebergForeignSnapshots#ADOPTED_SNAPSHOTS}, or null
+   *     IcebergForeignAdoption#ADOPTED_SNAPSHOTS}, or null
    */
   private void completeInstant(
       HoodieTableMetaClient metaClient,
@@ -703,12 +592,11 @@ public class IcebergTableFormat implements HoodieTableFormat {
       Predicate<String> withoutLiveRows,
       boolean rewrite,
       boolean validateConcurrentCommits,
-      Long baseSnapshotId,
       String adoptedSnapshots) {
     IcebergConversionTarget target = getIcebergConversionTarget(metaClient);
     target.stageTableProperties(tableProperties(metaClient, target));
     if (validateConcurrentCommits) {
-      target.stageConcurrencyValidation(baseSnapshotId);
+      target.stageConcurrencyValidation();
     }
     if (withoutLiveRows != null) {
       target.stageDataFilesWithoutLiveRows(withoutLiveRows);
@@ -717,16 +605,12 @@ public class IcebergTableFormat implements HoodieTableFormat {
       target.stageRewrite();
     }
     if (adoptedSnapshots != null) {
-      Table table = icebergTable(metaClient);
-      Set<Long> adoptedIds =
-          IcebergForeignSnapshots.parseAdoptedSnapshots(adoptedSnapshots).keySet();
-      IcebergForeignAdoption.LiveForeignFiles foreignFiles =
-          IcebergForeignAdoption.liveForeignFiles(table, adoptedIds);
+      Set<Long> adoptedIds = new HashSet<>();
+      for (String id : adoptedSnapshots.split(",")) {
+        adoptedIds.add(Long.parseLong(id.trim()));
+      }
       target.stageAdoption(
-          foreignFiles.dataFiles,
-          foreignFiles.deleteFiles,
-          IcebergForeignAdoption.baseFilesRemovedBy(table, adoptedIds),
-          Collections.singletonMap(IcebergForeignSnapshots.ADOPTED_SNAPSHOTS, adoptedSnapshots));
+          IcebergForeignAdoption.adoptedChanges(icebergTable(metaClient), adoptedIds));
     }
     if (deletedPositionsByBaseFile != null) {
       List<TableChange> tableChanges = new ArrayList<>();

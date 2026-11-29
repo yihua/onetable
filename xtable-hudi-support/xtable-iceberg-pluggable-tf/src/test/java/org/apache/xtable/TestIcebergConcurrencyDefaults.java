@@ -34,7 +34,7 @@ import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.config.HoodieLockConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 
-class TestIcebergForeignWrites {
+class TestIcebergConcurrencyDefaults {
 
   private static TypedProperties writeProps(String basePath) {
     TypedProperties props = new TypedProperties();
@@ -54,7 +54,8 @@ class TestIcebergForeignWrites {
   })
   void defaultsToOptimisticConcurrencyWithALockOnTheTablesStorage(
       String basePath, boolean objectStore) {
-    Map<String, String> defaults = IcebergForeignWrites.writeConfigDefaults(writeProps(basePath));
+    Map<String, String> defaults =
+        IcebergConcurrencyDefaults.writeConfigDefaults(writeProps(basePath));
     assertEquals(
         "OPTIMISTIC_CONCURRENCY_CONTROL",
         defaults.get(HoodieWriteConfig.WRITE_CONCURRENCY_MODE.key()));
@@ -73,6 +74,6 @@ class TestIcebergForeignWrites {
     if (basePath.startsWith("s3")) {
       props.setProperty(HoodieLockConfig.LOCK_PROVIDER_CLASS_NAME.key(), "some.Lock");
     }
-    assertTrue(IcebergForeignWrites.writeConfigDefaults(props).isEmpty());
+    assertTrue(IcebergConcurrencyDefaults.writeConfigDefaults(props).isEmpty());
   }
 }
