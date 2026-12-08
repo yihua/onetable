@@ -52,7 +52,8 @@ import org.apache.xtable.iceberg.IcebergTableManager;
 /**
  * The Hudi active timeline reconstructed from the Iceberg table: an instant counts as completed
  * only when a snapshot in the current snapshot's ancestry records it, so a rolled-back snapshot
- * that is still retained in table metadata cannot resurface its instant as completed.
+ * that is still retained in table metadata cannot resurface its instant as completed. An indexing
+ * instant is the exception: it publishes no snapshot, so its state is the one Hudi recorded.
  */
 public class IcebergActiveTimeline extends ActiveTimelineV2 {
   /** The actions that write data files and so publish a snapshot of their own. */
@@ -214,6 +215,11 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
             .map(
                 instant -> {
                   if (!instant.isCompleted() || recordedInstantKeys.contains(instantKey(instant))) {
+                    return instant;
+                  }
+                  // Building an index changes no data file and Hudi calls no table format hook for
+                  // it, so a completed build never has a snapshot and is complete without one.
+                  if (HoodieTimeline.INDEXING_ACTION.equals(instant.getAction())) {
                     return instant;
                   }
                   if (completedBeforeRetainedHistory(instant, oldestRecordedInstant)

@@ -156,6 +156,13 @@
             <groupId>org.apache.spark</groupId>
             <artifactId>spark-sql_${scala.binary.version}</artifactId>
         </dependency>
+        <!-- Hudi's SQL CREATE TABLE loads Hive's Parquet input format, which Spark distributions ship -->
+        <dependency>
+            <groupId>org.apache.spark</groupId>
+            <artifactId>spark-hive_${scala.binary.version}</artifactId>
+            <version>${spark.version}</version>
+            <scope>test</scope>
+        </dependency>
 
         <!-- Junit -->
         <dependency>
