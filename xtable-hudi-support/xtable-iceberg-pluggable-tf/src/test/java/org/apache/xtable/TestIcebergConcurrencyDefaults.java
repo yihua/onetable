@@ -19,7 +19,7 @@
 package org.apache.xtable;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 import java.util.Map;
 
@@ -31,6 +31,7 @@ import org.apache.hudi.client.transaction.lock.FileSystemBasedLockProvider;
 import org.apache.hudi.client.transaction.lock.StorageBasedLockProvider;
 import org.apache.hudi.common.config.LockConfiguration;
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.config.HoodieClusteringConfig;
 import org.apache.hudi.config.HoodieLockConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 
@@ -69,11 +70,27 @@ class TestIcebergConcurrencyDefaults {
 
   @ParameterizedTest
   @ValueSource(strings = {"unknownfs://host/db/t", "s3://bucket/db/t"})
-  void noDefaultsOnUnknownStorageOrWhenTheWriterSetsALock(String basePath) {
+  void noConcurrencyDefaultsOnUnknownStorageOrWhenTheWriterSetsALock(String basePath) {
     TypedProperties props = writeProps(basePath);
     if (basePath.startsWith("s3")) {
       props.setProperty(HoodieLockConfig.LOCK_PROVIDER_CLASS_NAME.key(), "some.Lock");
     }
-    assertTrue(IcebergConcurrencyDefaults.writeConfigDefaults(props).isEmpty());
+    Map<String, String> defaults = IcebergConcurrencyDefaults.writeConfigDefaults(props);
+    assertFalse(defaults.containsKey(HoodieWriteConfig.WRITE_CONCURRENCY_MODE.key()));
+    assertFalse(defaults.containsKey(HoodieLockConfig.LOCK_PROVIDER_CLASS_NAME.key()));
+    assertFalse(defaults.containsKey(LockConfiguration.FILESYSTEM_LOCK_EXPIRE_PROP_KEY));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"unknownfs://host/db/t", "s3://bucket/db/t", "/tmp/db/t"})
+  void updatesOfFileGroupsPendingClusteringRollTheClusteringBack(String basePath) {
+    TypedProperties props = writeProps(basePath);
+    props.setProperty(HoodieLockConfig.LOCK_PROVIDER_CLASS_NAME.key(), "some.Lock");
+    Map<String, String> defaults = IcebergConcurrencyDefaults.writeConfigDefaults(props);
+    assertEquals(
+        "org.apache.hudi.client.clustering.update.strategy.SparkAllowUpdateStrategy",
+        defaults.get(HoodieClusteringConfig.UPDATES_STRATEGY.key()));
+    assertEquals(
+        "true", defaults.get(HoodieClusteringConfig.ROLLBACK_PENDING_CLUSTERING_ON_CONFLICT.key()));
   }
 }

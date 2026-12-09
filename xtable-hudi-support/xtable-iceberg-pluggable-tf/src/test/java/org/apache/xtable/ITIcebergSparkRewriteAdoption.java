@@ -24,16 +24,20 @@ import static org.apache.xtable.IcebergTableAssertions.icebergTable;
 import static org.apache.xtable.IcebergTableAssertions.reconstructedTimeline;
 import static org.apache.xtable.MergeOnReadAssertions.assertIcebergMatchesHudi;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 
 import org.apache.spark.SparkConf;
+import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.DataFrameWriter;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
@@ -48,15 +52,20 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import org.apache.hudi.DataSourceUtils;
 import org.apache.hudi.client.HoodieReadClient;
+import org.apache.hudi.client.SparkRDDWriteClient;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.model.HoodieAvroPayload;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieWriteConflictException;
+import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.TableProperties;
@@ -325,7 +334,11 @@ class ITIcebergSparkRewriteAdoption {
   }
 
   private static DataFrameWriter<Row> hudiWrite(String tableName, String query) {
-    DataFrameWriter<Row> write = spark.sql(query).write().format("hudi");
+    return spark.sql(query).write().format("hudi").options(hudiOptions(tableName));
+  }
+
+  private static Map<String, String> hudiOptions(String tableName) {
+    Map<String, String> options = new HashMap<>();
     Properties settings = adopting();
     for (String name : settings.stringPropertyNames()) {
       // The data source creates a table at the version its writer asks for.
@@ -333,16 +346,81 @@ class ITIcebergSparkRewriteAdoption {
           name.equals(HoodieTableConfig.VERSION.key())
               ? HoodieWriteConfig.WRITE_TABLE_VERSION.key()
               : name;
-      write = write.option(option, settings.getProperty(name));
+      options.put(option, settings.getProperty(name));
     }
-    return write
-        .option(HoodieWriteConfig.TBL_NAME.key(), tableName)
-        .option("hoodie.datasource.write.recordkey.field", "key")
-        .option("hoodie.datasource.write.partitionpath.field", "")
-        .option(
-            "hoodie.datasource.write.keygenerator.class",
-            "org.apache.hudi.keygen.NonpartitionedKeyGenerator")
-        .option("hoodie.record.merge.mode", "COMMIT_TIME_ORDERING");
+    options.put(HoodieWriteConfig.TBL_NAME.key(), tableName);
+    options.put("hoodie.datasource.write.recordkey.field", "key");
+    options.put("hoodie.datasource.write.partitionpath.field", "");
+    options.put(
+        "hoodie.datasource.write.keygenerator.class",
+        "org.apache.hudi.keygen.NonpartitionedKeyGenerator");
+    options.put("hoodie.record.merge.mode", "COMMIT_TIME_ORDERING");
+    options.put("hoodie.datasource.write.table.type", "COPY_ON_WRITE");
+    return options;
+  }
+
+  /**
+   * A clustering is pending on file groups another writer then updates. The next Hudi write adopts
+   * the update and rolls the clustering back, rather than refuse the update and leave neither the
+   * adoption nor the clustering able to commit; a new clustering then completes.
+   */
+  @Test
+  void anUpdateOfAFileGroupPendingClusteringIsAdoptedAndRollsTheClusteringBack() throws Exception {
+    String tableName = "clustering_" + UUID.randomUUID().toString().replace("-", "_");
+    String location = tempDir.resolve("ice").resolve("db").resolve(tableName).toString();
+    String rows =
+        "SELECT 'k%d' AS key, CAST(%d AS DECIMAL(7,2)) AS small, CAST(0 AS DECIMAL(12,2)) AS large";
+    hudiWrite(tableName, String.format(rows, 1, 1)).mode(SaveMode.Overwrite).save(location);
+    hudiWrite(tableName, String.format(rows, 2, 2)).mode(SaveMode.Append).save(location);
+    String clustering;
+    try (SparkRDDWriteClient<?> client = writeClient(tableName, location)) {
+      clustering = client.scheduleClustering(Option.empty()).get();
+    }
+    copyOnWriteDml(location);
+
+    spark.sql(String.format("UPDATE %s SET small = 11 WHERE key = 'k1'", icebergName(tableName)));
+    hudiWrite(tableName, String.format(rows, 3, 3)).mode(SaveMode.Append).save(location);
+
+    HoodieTableMetaClient metaClient =
+        HoodieTableMetaClient.builder()
+            .setConf(HadoopFSUtils.getStorageConf(spark.sparkContext().hadoopConfiguration()))
+            .setBasePath(location)
+            .build();
+    assertFalse(
+        metaClient
+            .getActiveTimeline()
+            .filterPendingReplaceOrClusteringTimeline()
+            .containsInstant(clustering),
+        "the clustering the update conflicts with is rolled back");
+    try (SparkRDDWriteClient<?> client = writeClient(tableName, location)) {
+      String next = client.scheduleClustering(Option.empty()).get();
+      client.cluster(next, true);
+    }
+    String expected = "[[k1,11.00], [k2,2.00], [k3,3.00]]";
+    assertEquals(expected, keyAndSmall(spark.read().format("hudi").load(location)), "Hudi rows");
+    assertEquals(
+        expected, keyAndSmall(spark.read().format("iceberg").load(location)), "Iceberg rows");
+  }
+
+  private static String keyAndSmall(Dataset<Row> rows) {
+    return rows.select("key", "small").orderBy("key").collectAsList().toString();
+  }
+
+  private static SparkRDDWriteClient<?> writeClient(String tableName, String location)
+      throws Exception {
+    HoodieTableMetaClient metaClient =
+        HoodieTableMetaClient.builder()
+            .setConf(HadoopFSUtils.getStorageConf(spark.sparkContext().hadoopConfiguration()))
+            .setBasePath(location)
+            .build();
+    String schema = new TableSchemaResolver(metaClient).getTableSchema(false).toString();
+    return (SparkRDDWriteClient<?>)
+        DataSourceUtils.createHoodieClient(
+            JavaSparkContext.fromSparkContext(spark.sparkContext()),
+            schema,
+            location,
+            tableName,
+            hudiOptions(tableName));
   }
 
   private static TestJavaHudiTable newTable(String tableName, HoodieTableType tableType) {
