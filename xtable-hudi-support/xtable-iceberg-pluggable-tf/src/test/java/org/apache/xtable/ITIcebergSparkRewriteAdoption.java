@@ -266,6 +266,85 @@ class ITIcebergSparkRewriteAdoption {
     }
   }
 
+  /**
+   * Iceberg's engine writes a decimal of precision up to 18 as a Parquet INT32 or INT64 holding the
+   * unscaled value, where Hudi writes fixed-length bytes. Adopting the rows the other writer added
+   * or updated keeps their values.
+   */
+  @Test
+  void decimalsAnotherWriterKeepsAsUnscaledIntegersKeepTheirValues() {
+    String tableName = "decimals_" + UUID.randomUUID().toString().replace("-", "_");
+    String location = tempDir.resolve("ice").resolve("db").resolve(tableName).toString();
+    hudiWrite(
+            tableName,
+            "SELECT 'k1' AS key, CAST(1.25 AS DECIMAL(7,2)) AS small,"
+                + " CAST(1234567.89 AS DECIMAL(12,2)) AS large")
+        .mode(SaveMode.Overwrite)
+        .save(location);
+    copyOnWriteDml(location);
+
+    spark.sql(
+        String.format(
+            "MERGE INTO %s t USING (SELECT 'k1' AS key, CAST(12.34 AS DECIMAL(7,2)) AS small,"
+                + " CAST(12345.67 AS DECIMAL(12,2)) AS large UNION ALL SELECT 'k2',"
+                + " CAST(98765.43 AS DECIMAL(7,2)), CAST(9876543210.12 AS DECIMAL(12,2))) s"
+                + " ON t.key = s.key WHEN MATCHED THEN UPDATE SET t.small = s.small,"
+                + " t.large = s.large WHEN NOT MATCHED THEN INSERT (key, small, large)"
+                + " VALUES (s.key, s.small, s.large)",
+            icebergName(tableName)));
+    hudiWrite(
+            tableName,
+            "SELECT 'k3' AS key, CAST(0.01 AS DECIMAL(7,2)) AS small,"
+                + " CAST(1.00 AS DECIMAL(12,2)) AS large")
+        .mode(SaveMode.Append)
+        .save(location);
+
+    String expected = "[[k1,12.34,12345.67], [k2,98765.43,9876543210.12], [k3,0.01,1.00]]";
+    assertEquals(
+        expected,
+        spark
+            .read()
+            .format("hudi")
+            .load(location)
+            .select("key", "small", "large")
+            .orderBy("key")
+            .collectAsList()
+            .toString(),
+        "Hudi rows");
+    assertEquals(
+        expected,
+        spark
+            .read()
+            .format("iceberg")
+            .load(location)
+            .select("key", "small", "large")
+            .orderBy("key")
+            .collectAsList()
+            .toString(),
+        "Iceberg rows");
+  }
+
+  private static DataFrameWriter<Row> hudiWrite(String tableName, String query) {
+    DataFrameWriter<Row> write = spark.sql(query).write().format("hudi");
+    Properties settings = adopting();
+    for (String name : settings.stringPropertyNames()) {
+      // The data source creates a table at the version its writer asks for.
+      String option =
+          name.equals(HoodieTableConfig.VERSION.key())
+              ? HoodieWriteConfig.WRITE_TABLE_VERSION.key()
+              : name;
+      write = write.option(option, settings.getProperty(name));
+    }
+    return write
+        .option(HoodieWriteConfig.TBL_NAME.key(), tableName)
+        .option("hoodie.datasource.write.recordkey.field", "key")
+        .option("hoodie.datasource.write.partitionpath.field", "")
+        .option(
+            "hoodie.datasource.write.keygenerator.class",
+            "org.apache.hudi.keygen.NonpartitionedKeyGenerator")
+        .option("hoodie.record.merge.mode", "COMMIT_TIME_ORDERING");
+  }
+
   private static TestJavaHudiTable newTable(String tableName, HoodieTableType tableType) {
     // A path-based Iceberg table keeps its metadata where a Hadoop catalog looks for it, so a Hudi
     // table under the catalog's warehouse is the catalog table db.<name> for Spark's Iceberg SQL.

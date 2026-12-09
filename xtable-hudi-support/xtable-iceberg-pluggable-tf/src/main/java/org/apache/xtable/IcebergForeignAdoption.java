@@ -42,8 +42,10 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.avro.AvroParquetReader;
 import org.apache.parquet.avro.AvroReadSupport;
+import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetReader;
 import org.apache.parquet.hadoop.util.HadoopInputFile;
+import org.apache.parquet.schema.MessageType;
 
 import org.apache.hudi.common.HoodieTableFormat;
 import org.apache.hudi.common.config.HoodieConfig;
@@ -161,7 +163,9 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
      * onto the table's Avro schema the way it reads Hudi's base files.
      */
     Iterator<HoodieRecord> read(StorageConfiguration<?> storageConf) {
-      HoodieSchema schema = HoodieSchema.fromAvroSchema(new Schema.Parser().parse(avroSchema));
+      Schema tableSchema = new Schema.Parser().parse(avroSchema);
+      Schema readSchema = ParquetUnscaledDecimals.readSchema(tableSchema, fileSchema(storageConf));
+      HoodieSchema schema = HoodieSchema.fromAvroSchema(readSchema);
       KeyGenerator keyGenerator =
           keyGeneratorProps == null ? null : keyGenerator(keyGeneratorProps);
       StoragePath file = new StoragePath(path);
@@ -174,11 +178,13 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
           ClosableIterator<IndexedRecord> rows = reader.getIndexedRecordIterator(schema, schema)) {
         long position = 0;
         while (rows.hasNext()) {
-          GenericRecord row = (GenericRecord) rows.next();
+          IndexedRecord read = rows.next();
           long current = position++;
           if (deletedPositions.contains(current)) {
             continue;
           }
+          GenericRecord row =
+              ParquetUnscaledDecimals.restore((GenericRecord) read, readSchema, tableSchema);
           HoodieKey key;
           if (generatedKeyPrefix == null) {
             key = keyGenerator.getKey(row);
@@ -195,6 +201,17 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
         throw new ReadException("Failed to read the data file of another writer " + path, e);
       }
       return records.iterator();
+    }
+
+    private MessageType fileSchema(StorageConfiguration<?> storageConf) {
+      Configuration conf = new Configuration(storageConf.unwrapAs(Configuration.class));
+      try (ParquetFileReader reader =
+          ParquetFileReader.open(HadoopInputFile.fromPath(new Path(path), conf))) {
+        return reader.getFooter().getFileMetaData().getSchema();
+      } catch (IOException e) {
+        throw new ReadException(
+            "Failed to read the footer of the data file of another writer " + path, e);
+      }
     }
   }
 
