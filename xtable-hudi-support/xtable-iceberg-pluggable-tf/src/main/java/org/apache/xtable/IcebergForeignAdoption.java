@@ -85,6 +85,7 @@ import org.apache.iceberg.util.ContentFileUtil;
 import org.apache.xtable.exception.ReadException;
 import org.apache.xtable.iceberg.AdoptedForeignChanges;
 import org.apache.xtable.iceberg.ConcurrentForeignCommits;
+import org.apache.xtable.iceberg.DeleteFileIdentity;
 import org.apache.xtable.timeline.IcebergSnapshotInstants;
 
 /**
@@ -390,7 +391,9 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
   static AdoptedForeignChanges adoptedChanges(Table table, Set<Long> adoptedSnapshotIds) {
     Map<String, FileScanTask> liveFiles = liveFiles(table);
     Set<String> liveDeletes = new HashSet<>();
-    liveFiles.values().forEach(task -> task.deletes().forEach(f -> liveDeletes.add(f.location())));
+    liveFiles
+        .values()
+        .forEach(task -> task.deletes().forEach(f -> liveDeletes.add(DeleteFileIdentity.of(f))));
     Map<String, DataFile> appended = new LinkedHashMap<>();
     Set<String> removed = new HashSet<>();
     List<DeleteFile> deleteFiles = new ArrayList<>();
@@ -404,7 +407,7 @@ final class IcebergForeignAdoption implements HoodieTableFormat.ExternalChanges 
         appended.remove(file.location());
       }
       for (DeleteFile file : snapshot.addedDeleteFiles(table.io())) {
-        if (liveDeletes.contains(file.location())) {
+        if (liveDeletes.contains(DeleteFileIdentity.of(file))) {
           deleteFiles.add(file);
         }
       }

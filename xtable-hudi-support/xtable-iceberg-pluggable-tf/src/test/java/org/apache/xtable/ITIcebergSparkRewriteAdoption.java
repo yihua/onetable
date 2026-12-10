@@ -67,6 +67,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieWriteConflictException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.spark.actions.SparkActions;
@@ -334,10 +335,19 @@ class ITIcebergSparkRewriteAdoption {
   }
 
   private static DataFrameWriter<Row> hudiWrite(String tableName, String query) {
-    return spark.sql(query).write().format("hudi").options(hudiOptions(tableName));
+    return hudiWrite(tableName, query, HoodieTableType.COPY_ON_WRITE);
+  }
+
+  private static DataFrameWriter<Row> hudiWrite(
+      String tableName, String query, HoodieTableType tableType) {
+    return spark.sql(query).write().format("hudi").options(hudiOptions(tableName, tableType));
   }
 
   private static Map<String, String> hudiOptions(String tableName) {
+    return hudiOptions(tableName, HoodieTableType.COPY_ON_WRITE);
+  }
+
+  private static Map<String, String> hudiOptions(String tableName, HoodieTableType tableType) {
     Map<String, String> options = new HashMap<>();
     Properties settings = adopting();
     for (String name : settings.stringPropertyNames()) {
@@ -355,7 +365,7 @@ class ITIcebergSparkRewriteAdoption {
         "hoodie.datasource.write.keygenerator.class",
         "org.apache.hudi.keygen.NonpartitionedKeyGenerator");
     options.put("hoodie.record.merge.mode", "COMMIT_TIME_ORDERING");
-    options.put("hoodie.datasource.write.table.type", "COPY_ON_WRITE");
+    options.put("hoodie.datasource.write.table.type", tableType.name());
     return options;
   }
 
@@ -397,6 +407,69 @@ class ITIcebergSparkRewriteAdoption {
       client.cluster(next, true);
     }
     String expected = "[[k1,11.00], [k2,2.00], [k3,3.00]]";
+    assertEquals(expected, keyAndSmall(spark.read().format("hudi").load(location)), "Hudi rows");
+    assertEquals(
+        expected, keyAndSmall(spark.read().format("iceberg").load(location)), "Iceberg rows");
+  }
+
+  /**
+   * Another writer updates rows of two Hudi base files twice with merge-on-read DML, so its second
+   * deletion vector for each file replaces its first, and each statement keeps the deletion vectors
+   * of both files in one Puffin file. The next Hudi write adopts both updates, and each file then
+   * has one deletion vector, with every deleted position.
+   */
+  @ParameterizedTest
+  @EnumSource(HoodieTableType.class)
+  void twoDeletionVectorsOfAnotherWriterForOneFileAreAdoptedAsOne(HoodieTableType tableType) {
+    String tableName = "two_dvs_" + UUID.randomUUID().toString().replace("-", "_");
+    String location = tempDir.resolve("ice").resolve("db").resolve(tableName).toString();
+    hudiWrite(
+            tableName,
+            "SELECT concat('k', id) AS key, CAST(id AS DECIMAL(7,2)) AS small,"
+                + " CAST(0 AS DECIMAL(12,2)) AS large FROM range(10)",
+            tableType)
+        .mode(SaveMode.Overwrite)
+        .save(location);
+    hudiWrite(
+            tableName,
+            "SELECT concat('k', id) AS key, CAST(id AS DECIMAL(7,2)) AS small,"
+                + " CAST(0 AS DECIMAL(12,2)) AS large FROM range(11, 20)",
+            tableType)
+        .mode(SaveMode.Append)
+        .save(location);
+    icebergTable(location)
+        .updateProperties()
+        .set(TableProperties.DELETE_MODE, "merge-on-read")
+        .set(TableProperties.UPDATE_MODE, "merge-on-read")
+        .set(TableProperties.MERGE_MODE, "merge-on-read")
+        .commit();
+
+    spark.sql(
+        String.format(
+            "UPDATE %s SET small = small + 100 WHERE key IN ('k1', 'k11')",
+            icebergName(tableName)));
+    spark.sql(
+        String.format(
+            "UPDATE %s SET small = small + 100 WHERE key IN ('k2', 'k12')",
+            icebergName(tableName)));
+    hudiWrite(
+            tableName,
+            "SELECT 'k10' AS key, CAST(10 AS DECIMAL(7,2)) AS small,"
+                + " CAST(0 AS DECIMAL(12,2)) AS large",
+            tableType)
+        .mode(SaveMode.Append)
+        .save(location);
+
+    for (FileScanTask task : icebergTable(location).newScan().planFiles()) {
+      assertTrue(
+          task.deletes().size() <= 1,
+          "at most one deletion vector for " + task.file().location() + ": " + task.deletes());
+    }
+    String expected =
+        "[[k0,0.00], [k1,101.00], [k10,10.00], [k11,111.00], [k12,112.00], [k13,13.00],"
+            + " [k14,14.00], [k15,15.00], [k16,16.00], [k17,17.00], [k18,18.00], [k19,19.00],"
+            + " [k2,102.00], [k3,3.00], [k4,4.00], [k5,5.00], [k6,6.00], [k7,7.00], [k8,8.00],"
+            + " [k9,9.00]]";
     assertEquals(expected, keyAndSmall(spark.read().format("hudi").load(location)), "Hudi rows");
     assertEquals(
         expected, keyAndSmall(spark.read().format("iceberg").load(location)), "Iceberg rows");

@@ -683,14 +683,18 @@ public class IcebergDataFileUpdatesSync {
             writeDeletionVectors(
                 table, positionsToWrite, liveFiles, filesAdded, previousPositions, partitionSpec);
         deletesAdded.addAll(written.deleteFiles());
-        written.rewrittenDeleteFiles().forEach(file -> deletesRemoved.put(file.location(), file));
+        written
+            .rewrittenDeleteFiles()
+            .forEach(file -> deletesRemoved.put(DeleteFileIdentity.of(file), file));
         deletionVectorFiles =
             written.deleteFiles().stream()
                 .map(DeleteFile::location)
                 .collect(Collectors.toCollection(HashSet::new));
       }
     }
-    adoption.getLiveDeleteFiles().forEach(file -> deletesRemoved.put(file.location(), file));
+    adoption
+        .getLiveDeleteFiles()
+        .forEach(file -> deletesRemoved.put(DeleteFileIdentity.of(file), file));
     Map<String, String> summary =
         Collections.singletonMap(
             ConcurrentForeignCommits.ADOPTED_SNAPSHOTS,
