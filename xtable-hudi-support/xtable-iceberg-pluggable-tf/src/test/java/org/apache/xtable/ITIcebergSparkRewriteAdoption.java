@@ -475,12 +475,90 @@ class ITIcebergSparkRewriteAdoption {
         expected, keyAndSmall(spark.read().format("iceberg").load(location)), "Iceberg rows");
   }
 
+  /**
+   * Another writer runs merge-on-read MERGE batches that delete, update and insert rows, also rows
+   * earlier adoptions wrote to Hudi base files; Hudi adopts after some batches. Hudi and Iceberg
+   * readers read what a plain Iceberg table given the same batches holds, after every adoption.
+   */
+  @ParameterizedTest
+  @EnumSource(HoodieTableType.class)
+  void mergeBatchesOfAnotherWriterAdoptedInStepsMatchAPlainIcebergTable(HoodieTableType tableType)
+      throws Exception {
+    String tableName = "batches_" + UUID.randomUUID().toString().replace("-", "_");
+    String location = tempDir.resolve("ice").resolve("db").resolve(tableName).toString();
+    String reference = "ice_path.db." + tableName + "_ref";
+    String initial =
+        "SELECT concat('k', id) AS key, CAST(id AS DECIMAL(7,2)) AS small,"
+            + " CAST(0 AS DECIMAL(12,2)) AS large FROM range(%d, %d)";
+    hudiWrite(tableName, String.format(initial, 0, 50), tableType)
+        .mode(SaveMode.Overwrite)
+        .save(location);
+    hudiWrite(tableName, String.format(initial, 50, 100), tableType)
+        .mode(SaveMode.Append)
+        .save(location);
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s USING iceberg TBLPROPERTIES ('format-version'='3') AS %s",
+            reference, String.format(initial, 0, 100)));
+    for (String table : new String[] {icebergName(tableName), reference}) {
+      spark.sql(
+          String.format(
+              "ALTER TABLE %s SET TBLPROPERTIES ('write.delete.mode'='merge-on-read',"
+                  + " 'write.update.mode'='merge-on-read', 'write.merge.mode'='merge-on-read')",
+              table));
+    }
+    for (int batch = 1; batch <= 6; batch++) {
+      // Deletes and updates of rows of every earlier batch, and new rows.
+      String source =
+          String.format(
+              "SELECT key, small + %1$d AS small, large, pmod(hash(key, %1$d), 4) = 0 AS del"
+                  + " FROM %2$s WHERE pmod(hash(key, %1$d), 3) = 0 UNION ALL"
+                  + " SELECT concat('n%1$d_', id), CAST(id AS DECIMAL(7,2)),"
+                  + " CAST(%1$d AS DECIMAL(12,2)), false FROM range(20)",
+              batch, reference);
+      spark.sql(String.format("CREATE OR REPLACE TEMP VIEW batch_source AS %s", source));
+      spark.sql("CACHE TABLE batch_source");
+      for (String table : new String[] {icebergName(tableName), reference}) {
+        // Spark's catalog caches the table; Hudi committed to it since.
+        spark.sql("REFRESH TABLE " + table);
+        spark.sql(
+            String.format(
+                "MERGE INTO %s t USING batch_source s ON t.key = s.key"
+                    + " WHEN MATCHED AND s.del THEN DELETE"
+                    + " WHEN MATCHED THEN UPDATE SET t.small = s.small"
+                    + " WHEN NOT MATCHED AND NOT s.del THEN INSERT (key, small, large)"
+                    + " VALUES (s.key, s.small, s.large)",
+                table));
+      }
+      spark.sql("UNCACHE TABLE batch_source");
+      if (batch % 2 == 0 || batch == 5) {
+        try (SparkRDDWriteClient<?> client = writeClient(tableName, location, tableType)) {
+          client.adoptExternalChanges();
+        }
+        String expected = keyAndSmall(spark.table(reference));
+        assertEquals(
+            expected,
+            keyAndSmall(spark.read().format("hudi").load(location)),
+            "Hudi rows after batch " + batch);
+        assertEquals(
+            expected,
+            keyAndSmall(spark.read().format("iceberg").load(location)),
+            "Iceberg rows after batch " + batch);
+      }
+    }
+  }
+
   private static String keyAndSmall(Dataset<Row> rows) {
     return rows.select("key", "small").orderBy("key").collectAsList().toString();
   }
 
   private static SparkRDDWriteClient<?> writeClient(String tableName, String location)
       throws Exception {
+    return writeClient(tableName, location, HoodieTableType.COPY_ON_WRITE);
+  }
+
+  private static SparkRDDWriteClient<?> writeClient(
+      String tableName, String location, HoodieTableType tableType) throws Exception {
     HoodieTableMetaClient metaClient =
         HoodieTableMetaClient.builder()
             .setConf(HadoopFSUtils.getStorageConf(spark.sparkContext().hadoopConfiguration()))
@@ -493,7 +571,7 @@ class ITIcebergSparkRewriteAdoption {
             schema,
             location,
             tableName,
-            hudiOptions(tableName));
+            hudiOptions(tableName, tableType));
   }
 
   private static TestJavaHudiTable newTable(String tableName, HoodieTableType tableType) {
