@@ -49,6 +49,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -487,6 +488,8 @@ class ITIcebergSparkRewriteAdoption {
     String tableName = "batches_" + UUID.randomUUID().toString().replace("-", "_");
     String location = tempDir.resolve("ice").resolve("db").resolve(tableName).toString();
     String reference = "ice_path.db." + tableName + "_ref";
+    // The tests of this class share the Spark session and run concurrently.
+    String view = tableName + "_source";
     String initial =
         "SELECT concat('k', id) AS key, CAST(id AS DECIMAL(7,2)) AS small,"
             + " CAST(0 AS DECIMAL(12,2)) AS large FROM range(%d, %d)";
@@ -516,21 +519,21 @@ class ITIcebergSparkRewriteAdoption {
                   + " SELECT concat('n%1$d_', id), CAST(id AS DECIMAL(7,2)),"
                   + " CAST(%1$d AS DECIMAL(12,2)), false FROM range(20)",
               batch, reference);
-      spark.sql(String.format("CREATE OR REPLACE TEMP VIEW batch_source AS %s", source));
-      spark.sql("CACHE TABLE batch_source");
+      spark.sql(String.format("CREATE OR REPLACE TEMP VIEW %s AS %s", view, source));
+      spark.sql("CACHE TABLE " + view);
       for (String table : new String[] {icebergName(tableName), reference}) {
         // Spark's catalog caches the table; Hudi committed to it since.
         spark.sql("REFRESH TABLE " + table);
         spark.sql(
             String.format(
-                "MERGE INTO %s t USING batch_source s ON t.key = s.key"
+                "MERGE INTO %s t USING %s s ON t.key = s.key"
                     + " WHEN MATCHED AND s.del THEN DELETE"
                     + " WHEN MATCHED THEN UPDATE SET t.small = s.small"
                     + " WHEN NOT MATCHED AND NOT s.del THEN INSERT (key, small, large)"
                     + " VALUES (s.key, s.small, s.large)",
-                table));
+                table, view));
       }
-      spark.sql("UNCACHE TABLE batch_source");
+      spark.sql("UNCACHE TABLE " + view);
       if (batch % 2 == 0 || batch == 5) {
         try (SparkRDDWriteClient<?> client = writeClient(tableName, location, tableType)) {
           client.adoptExternalChanges();
@@ -545,6 +548,137 @@ class ITIcebergSparkRewriteAdoption {
             keyAndSmall(spark.read().format("iceberg").load(location)),
             "Iceberg rows after batch " + batch);
       }
+    }
+  }
+
+  /**
+   * Another writer runs merge-on-read MERGE batches, then a Hudi Spark SQL MERGE takes the pipeline
+   * over with the same statements (scenario foreign), or Hudi runs every batch (scenario hudi). The
+   * rows its matched clauses delete are gone, and Hudi and Iceberg readers read what a plain
+   * Iceberg table given the same batches holds.
+   */
+  @ParameterizedTest
+  @CsvSource({"SIMPLE,foreign", "RECORD_INDEX,foreign", "RECORD_INDEX,hudi"})
+  void hudiSqlMergeBatchesAfterAnotherWritersBatchesMatchAPlainIcebergTable(
+      String indexType, String scenario) throws Exception {
+    String tableName = "sqlmerge_" + UUID.randomUUID().toString().replace("-", "_");
+    String location = tempDir.resolve("ice").resolve("db").resolve(tableName).toString();
+    String reference = "ice_path.db." + tableName + "_ref";
+    String hudiTable = "default." + tableName + "_hudi";
+    Map<String, String> options = hudiOptions(tableName, HoodieTableType.MERGE_ON_READ);
+    options.put("hoodie.index.type", indexType);
+    if (indexType.equals("RECORD_INDEX")) {
+      options.put("hoodie.metadata.record.index.enable", "true");
+    }
+    // A nullable key, as a load from Parquet files gives: Spark SQL writes the key nullable.
+    String initial =
+        "SELECT if(id < 0, NULL, concat('k', id)) AS key, CAST(id AS DECIMAL(7,2)) AS small,"
+            + " CAST(0 AS DECIMAL(12,2)) AS large FROM range(%d, %d)";
+    for (int[] range : new int[][] {{0, 50}, {50, 100}}) {
+      spark
+          .sql(String.format(initial, range[0], range[1]))
+          .write()
+          .format("hudi")
+          .options(options)
+          .mode(range[0] == 0 ? SaveMode.Overwrite : SaveMode.Append)
+          .save(location);
+    }
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s USING iceberg TBLPROPERTIES ('format-version'='3') AS %s",
+            reference, String.format(initial, 0, 100)));
+    for (String table : new String[] {icebergName(tableName), reference}) {
+      spark.sql(
+          String.format(
+              "ALTER TABLE %s SET TBLPROPERTIES ('write.delete.mode'='merge-on-read',"
+                  + " 'write.update.mode'='merge-on-read', 'write.merge.mode'='merge-on-read')",
+              table));
+    }
+    // Write settings as table properties: the tests of this class share the Spark session.
+    StringBuilder writeSettings = new StringBuilder();
+    for (String key :
+        new String[] {
+          "hoodie.index.type",
+          "hoodie.metadata.record.index.enable",
+          MergeOnReadAssertions.UPDATES_AS_DELETES_AND_INSERTS,
+          "hoodie.parquet.small.file.limit"
+        }) {
+      if (options.containsKey(key)) {
+        writeSettings
+            .append(writeSettings.length() == 0 ? "" : ", ")
+            .append(String.format("'%s'='%s'", key, options.get(key)));
+      }
+    }
+    spark.sql(
+        String.format(
+            "CREATE TABLE %s USING hudi LOCATION '%s' TBLPROPERTIES (%s)",
+            hudiTable, location, writeSettings));
+    String view = tableName + "_source";
+    try {
+      for (int batch = 1; batch <= 5; batch++) {
+        String source =
+            String.format(
+                "SELECT key, small + %1$d AS small, large + %1$d AS large,"
+                    + " pmod(hash(key, %1$d), 4) = 0 AS del FROM %2$s"
+                    + " WHERE pmod(hash(key, %1$d), 3) = 0 UNION ALL"
+                    + " SELECT concat('n%1$d_', id), CAST(id AS DECIMAL(7,2)),"
+                    + " CAST(%1$d AS DECIMAL(12,2)), false FROM range(20)",
+                batch, reference);
+        spark.sql(String.format("CREATE OR REPLACE TEMP VIEW %s AS %s", view, source));
+        spark.sql("CACHE TABLE " + view);
+        // The first two batches come from the other writer, the rest from Hudi.
+        String target =
+            scenario.equals("foreign") && batch <= 2 ? icebergName(tableName) : hudiTable;
+        for (String table : new String[] {target, reference}) {
+          spark.sql("REFRESH TABLE " + table);
+          spark.sql(
+              String.format(
+                  "MERGE INTO %s t USING %s s ON t.key = s.key"
+                      + " WHEN MATCHED AND s.del THEN DELETE"
+                      + " WHEN MATCHED THEN UPDATE SET t.small = s.small, t.large = s.large"
+                      + " WHEN NOT MATCHED AND NOT s.del THEN INSERT (key, small, large)"
+                      + " VALUES (s.key, s.small, s.large)",
+                  table, view));
+        }
+        spark.sql("UNCACHE TABLE " + view);
+        if (batch == 2 && scenario.equals("foreign")) {
+          try (SparkRDDWriteClient<?> client =
+              (SparkRDDWriteClient<?>)
+                  DataSourceUtils.createHoodieClient(
+                      JavaSparkContext.fromSparkContext(spark.sparkContext()),
+                      new TableSchemaResolver(
+                              HoodieTableMetaClient.builder()
+                                  .setConf(
+                                      HadoopFSUtils.getStorageConf(
+                                          spark.sparkContext().hadoopConfiguration()))
+                                  .setBasePath(location)
+                                  .build())
+                          .getTableSchema(false)
+                          .toString(),
+                      location,
+                      tableName,
+                      options)) {
+            client.adoptExternalChanges();
+          }
+        }
+        if (batch >= 2 || !scenario.equals("foreign")) {
+          String expected = keyAndSmall(spark.table(reference));
+          assertEquals(
+              expected,
+              keyAndSmall(spark.read().format("hudi").load(location)),
+              "Hudi rows after batch " + batch);
+        }
+        if (batch >= 2 || !scenario.equals("foreign")) {
+          String expected = keyAndSmall(spark.table(reference));
+          assertEquals(
+              expected,
+              keyAndSmall(spark.read().format("iceberg").load(location)),
+              "Iceberg rows after batch " + batch);
+        }
+      }
+    } finally {
+      spark.sql("DROP VIEW IF EXISTS " + view);
+      spark.sql("DROP TABLE IF EXISTS " + hudiTable);
     }
   }
 
