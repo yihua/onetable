@@ -53,6 +53,9 @@ import org.apache.xtable.iceberg.IcebergTableManager;
  * The Hudi active timeline reconstructed from the Iceberg table: an instant counts as completed
  * only when a snapshot in the current snapshot's ancestry records it, so a rolled-back snapshot
  * that is still retained in table metadata cannot resurface its instant as completed.
+ *
+ * <p>Snapshots committed by another Iceberg writer record no instant and are left out, see {@link
+ * IcebergForeignSnapshots}. Hudi readers see their changes once a Hudi commit adopts them.
  */
 public class IcebergActiveTimeline extends ActiveTimelineV2 {
   /** The actions that write data files and so publish a snapshot of their own. */
@@ -115,6 +118,7 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
    */
   @Override
   public void saveToRollbackRequested(HoodieInstant instant, HoodieRollbackPlan metadata) {
+    refuseRollbackOfAPublishedInstant(metadata);
     if (expiredHistoryKeys != null && metadata.getInstantToRollback() != null) {
       String key =
           metadata.getInstantToRollback().getCommitTime()
@@ -130,6 +134,53 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
       }
     }
     super.saveToRollbackRequested(instant, metadata);
+  }
+
+  /**
+   * An instant this timeline reports pending, because no snapshot recorded it when the timeline was
+   * loaded, can have been published since: its writer was slow, or its Iceberg commit failed with
+   * an unknown outcome and in fact landed. Rolling it back would delete the files of a commit
+   * Iceberg readers already see, so the rollback is refused before its plan is written.
+   */
+  private void refuseRollbackOfAPublishedInstant(HoodieRollbackPlan metadata) {
+    if (metaClient == null || metadata.getInstantToRollback() == null) {
+      return;
+    }
+    String commitTime = metadata.getInstantToRollback().getCommitTime();
+    String action = metadata.getInstantToRollback().getAction();
+    boolean completedHere =
+        getInstantsAsStream()
+            .anyMatch(
+                i ->
+                    i.isCompleted()
+                        && i.requestedTime().equals(commitTime)
+                        && i.getAction().equals(action));
+    if (completedHere) {
+      return;
+    }
+    IcebergTableManager icebergTableManager =
+        IcebergTableManager.of((Configuration) metaClient.getStorageConf().unwrap());
+    IcebergFormatConfig formatConfig = IcebergFormatConfig.of(metaClient);
+    if (!formatConfig.tableExists(icebergTableManager, metaClient)) {
+      return;
+    }
+    Table icebergTable = formatConfig.getTable(icebergTableManager, metaClient);
+    for (Snapshot snapshot : IcebergSnapshotInstants.recordedAncestorsOldestFirst(icebergTable)) {
+      HoodieInstant recorded =
+          IcebergSnapshotInstants.recordedInstant(snapshot, metaClient.getInstantGenerator());
+      // A compaction or clustering shows as pending under its own action and is recorded under
+      // the action it completes as, so only the time identifies it; a savepoint shares its
+      // commit's time and is not what a rollback undoes.
+      if (recorded.requestedTime().equals(commitTime)
+          && !HoodieTimeline.SAVEPOINT_ACTION.equals(recorded.getAction())) {
+        throw new IllegalStateException(
+            String.format(
+                "Instant %s of table %s is recorded by Iceberg snapshot %d, so it completed after"
+                    + " this writer loaded the timeline; it is not rolled back. Reload the table"
+                    + " and retry",
+                commitTime, metaClient.getTableConfig().getTableName(), snapshot.snapshotId()));
+      }
+    }
   }
 
   /** A restore left pending by a native writer is refused before it schedules any rollback. */
@@ -185,7 +236,7 @@ public class IcebergActiveTimeline extends ActiveTimelineV2 {
           instant -> hasMarkers(metaClient, instant));
     }
     Table icebergTable = formatConfig.getTable(icebergTableManager, metaClient);
-    List<Snapshot> ancestors = IcebergSnapshotInstants.ancestorsOldestFirst(icebergTable);
+    List<Snapshot> ancestors = IcebergSnapshotInstants.recordedAncestorsOldestFirst(icebergTable);
     Set<String> recordedInstantKeys = new HashSet<>();
     for (Snapshot snapshot : ancestors) {
       recordedInstantKeys.add(

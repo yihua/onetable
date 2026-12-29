@@ -73,7 +73,22 @@ public class IcebergTimelineArchiver {
             .map(IcebergActiveTimeline::instantKey)
             .collect(Collectors.toSet());
     List<Long> expireSnapshots = new ArrayList<>();
-    for (Snapshot snapshot : IcebergSnapshotInstants.ancestorsOldestFirst(table)) {
+    // A snapshot another Iceberg writer committed records no instant. It is expired only together
+    // with a newer snapshot whose instant Hudi archived, so it never ends the retained ancestry.
+    List<Long> foreignSnapshots = new ArrayList<>();
+    List<Snapshot> ancestors = IcebergSnapshotInstants.ancestorsOldestFirst(table);
+    // A foreign snapshot that changes data and is not adopted yet is adopted from its own
+    // manifests,
+    // or undone by rolling the table back to its parent, so neither it nor its parent is expired.
+    int notAdopted = IcebergForeignSnapshots.state(table, ancestors).indexOfFirstNotAdopted();
+    if (notAdopted >= 0) {
+      ancestors = ancestors.subList(0, Math.max(0, notAdopted - 1));
+    }
+    for (Snapshot snapshot : ancestors) {
+      if (!IcebergSnapshotInstants.recordsInstant(snapshot)) {
+        foreignSnapshots.add(snapshot.snapshotId());
+        continue;
+      }
       HoodieInstant hoodieInstant =
           IcebergSnapshotInstants.recordedInstant(snapshot, metaClient.getInstantGenerator());
       String instantKey = IcebergActiveTimeline.instantKey(hoodieInstant);
@@ -84,6 +99,8 @@ public class IcebergTimelineArchiver {
       if (!archivedInstantKeys.contains(instantKey) && activeInstantKeys.contains(instantKey)) {
         break;
       }
+      expireSnapshots.addAll(foreignSnapshots);
+      foreignSnapshots.clear();
       expireSnapshots.add(snapshot.snapshotId());
     }
     target.beginSync(internalTable);

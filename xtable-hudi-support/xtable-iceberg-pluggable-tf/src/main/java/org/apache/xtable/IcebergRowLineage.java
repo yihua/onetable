@@ -23,9 +23,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.apache.parquet.schema.MessageType;
@@ -74,6 +76,7 @@ import org.apache.xtable.iceberg.IcebergPartitionValueConverter;
 import org.apache.xtable.iceberg.IcebergSchemaExtractor;
 import org.apache.xtable.model.schema.InternalPartitionField;
 import org.apache.xtable.model.stat.PartitionValue;
+import org.apache.xtable.timeline.IcebergSnapshotInstants;
 
 /**
  * Row lineage of an Iceberg table at format version 3, kept across Hudi rewrites of base files.
@@ -239,7 +242,8 @@ final class IcebergRowLineage {
               .get(path);
     }
     if (lineage == null) {
-      if (holdsNoLiveRows(metaClient, path)) {
+      if (holdsNoLiveRows(metaClient, path)
+          || removedByAnotherWriter(table, metadata, snapshot, path)) {
         return null;
       }
       throw notInSnapshot(tableName, path, snapshot.snapshotId());
@@ -271,6 +275,9 @@ final class IcebergRowLineage {
   }
 
   /** The Iceberg table of the Hudi table, loaded once per process and refreshed on every use. */
+  /** The data files other writers removed, by table location and current snapshot. */
+  private static final Map<String, Set<String>> REMOVED_BY_OTHER_WRITERS = lruCache(64);
+
   private static Table cachedTable(HoodieTableMetaClient metaClient) {
     return TABLES.computeIfAbsent(
         metaClient.getBasePath().toString(),
@@ -305,6 +312,32 @@ final class IcebergRowLineage {
             return size() > maxEntries;
           }
         });
+  }
+
+  /**
+   * Whether another Iceberg writer removed the base file, as a copy-on-write DELETE, UPDATE or
+   * MERGE or a rewrite of data files does. Its rows live on in that writer's files, and the Hudi
+   * commit that adopts the change rewrites them with new row ids, see {@link
+   * IcebergForeignAdoption}.
+   */
+  private static boolean removedByAnotherWriter(
+      Table table, TableMetadata metadata, Snapshot current, String path) {
+    Set<String> removed =
+        REMOVED_BY_OTHER_WRITERS.computeIfAbsent(
+            metadata.location() + "@" + current.snapshotId(),
+            key -> {
+              Set<String> paths = new HashSet<>();
+              for (Snapshot snapshot = current;
+                  snapshot != null;
+                  snapshot =
+                      snapshot.parentId() == null ? null : metadata.snapshot(snapshot.parentId())) {
+                if (!IcebergSnapshotInstants.recordsInstant(snapshot)) {
+                  snapshot.removedDataFiles(table.io()).forEach(file -> paths.add(file.location()));
+                }
+              }
+              return paths;
+            });
+    return removed.contains(path);
   }
 
   private static HoodieException notInSnapshot(String tableName, String path, Long snapshotId) {

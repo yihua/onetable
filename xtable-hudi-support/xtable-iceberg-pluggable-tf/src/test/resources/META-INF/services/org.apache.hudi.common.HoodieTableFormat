@@ -16,3 +16,4 @@
 # limitations under the License.
 ##########################################################################
 org.apache.xtable.IcebergTableFormatWithoutRowLineageColumns
+org.apache.xtable.IcebergTableFormatWithInterleavedCommits

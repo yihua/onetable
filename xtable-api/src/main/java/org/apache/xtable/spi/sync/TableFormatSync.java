@@ -204,6 +204,7 @@ public class TableFormatSync {
                         .errorMessage(e.getMessage())
                         .errorDescription("Failed to sync " + mode.name())
                         .canRetryOnFailure(true)
+                        .cause(e)
                         .build())
                 .build())
         .syncStartTime(startTime)
